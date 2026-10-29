@@ -50,7 +50,9 @@ impl HelpOverlay {
         AppAction::None
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// Render the overlay; returns the `[x]` close-button rect so mouse
+    /// clicks on it can be routed as Esc.
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> Rect {
         let bindings = help_content(theme);
 
         // Popup geometry
@@ -71,7 +73,7 @@ impl HelpOverlay {
 
         let title = format!("Key Bindings  [{}/{}]", scroll + 1, max_scroll + 1);
 
-        let inner = popup::render_popup(
+        let layout = popup::render_popup(
             frame,
             area,
             theme,
@@ -79,7 +81,9 @@ impl HelpOverlay {
             &[],
             70,
             popup_height,
+            true,
         );
+        let inner = layout.inner;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -115,6 +119,7 @@ impl HelpOverlay {
         ]);
         let footer_p = Paragraph::new(vec![separator, hint]).style(Style::default().fg(theme.fg));
         frame.render_widget(footer_p, chunks[1]);
+        layout.close
     }
 }
 
@@ -174,7 +179,7 @@ fn help_content(theme: &Theme) -> Vec<Line<'static>> {
         binding("O", "Organize entire library (preview + apply)"),
         binding("p", "Play album (or marked albums) in external player"),
         binding("a", "Add whole album to a collection"),
-        binding("s", "Sort (cycle: artist, album, year, tracks)"),
+        binding("s", "Sort (cycle: artist, album, year, tracks, format)"),
         binding("S", "Toggle sort direction (asc/desc)"),
         binding("d", "Delete album(s) (with file-removal opt-in)"),
         Line::from(""),
@@ -194,6 +199,8 @@ fn help_content(theme: &Theme) -> Vec<Line<'static>> {
         binding("R", "Rename collection"),
         binding("O", "Organize all collections (preview + apply)"),
         binding("p", "Play collection (or marked) in external player"),
+        binding("s", "Sort (cycle: name, tracks, duration)"),
+        binding("S", "Toggle sort direction (asc/desc)"),
         binding("d", "Delete collection(s) (with file-removal opt-in)"),
         binding("Enter", "Browse collection"),
         Line::from(""),
@@ -206,5 +213,14 @@ fn help_content(theme: &Theme) -> Vec<Line<'static>> {
         binding("o", "Open file location in system file manager"),
         binding("x", "Remove track from collection (with file-removal opt-in)"),
         binding("d", "Delete track(s) from library (with file-removal opt-in)"),
+        Line::from(""),
+        section("Mouse"),
+        binding("Wheel", "Scroll list (3 rows per notch)"),
+        binding("Click", "Select row / focus search bar"),
+        binding("Double-click", "Open (album/collection → detail, track → editor)"),
+        binding("Header click", "Sort by column (again = toggle direction)"),
+        binding("Status bar", "Hints are clickable, act as the labeled key"),
+        binding("Popup [x]", "Close (same as Esc)"),
+        binding("ui.mouse", "Set false to disable capture (Shift+drag selects text)"),
     ]
 }

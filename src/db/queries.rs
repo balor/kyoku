@@ -366,6 +366,7 @@ pub enum AlbumSort {
     Album,
     Year,
     TrackCount,
+    Format,
 }
 
 impl AlbumSort {
@@ -374,7 +375,8 @@ impl AlbumSort {
             Self::Artist => Self::Album,
             Self::Album => Self::Year,
             Self::Year => Self::TrackCount,
-            Self::TrackCount => Self::Artist,
+            Self::TrackCount => Self::Format,
+            Self::Format => Self::Artist,
         }
     }
 
@@ -384,6 +386,8 @@ impl AlbumSort {
             Self::Album => "a.title COLLATE NOCASE",
             Self::Year => "a.year",
             Self::TrackCount => "track_count",
+            // The comma-joined distinct formats ("flac,mp3"), alphabetical.
+            Self::Format => "formats",
         }
     }
 }
@@ -666,9 +670,40 @@ pub fn get_album_tracks(
     Ok(result)
 }
 
-/// List all collections with track counts.
-pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionRow>> {
-    let mut stmt = conn.prepare(
+/// Sort order for the collections list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionSort {
+    Name,
+    TrackCount,
+    Duration,
+}
+
+impl CollectionSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::TrackCount,
+            Self::TrackCount => Self::Duration,
+            Self::Duration => Self::Name,
+        }
+    }
+
+    fn order_clause(self) -> &'static str {
+        match self {
+            Self::Name => "c.name COLLATE NOCASE",
+            Self::TrackCount => "track_count",
+            Self::Duration => "total_duration_ms",
+        }
+    }
+}
+
+/// List all collections with track counts, sorted as requested.
+pub fn list_collections_sorted(
+    conn: &Connection,
+    sort: CollectionSort,
+    ascending: bool,
+) -> Result<Vec<CollectionRow>> {
+    let dir = if ascending { "ASC" } else { "DESC" };
+    let sql = format!(
         "SELECT c.id, c.name, c.description,
                 COUNT(ct.track_id) as track_count,
                 COALESCE(SUM(t.duration_ms), 0) as total_duration_ms
@@ -676,8 +711,11 @@ pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionRow>> {
          LEFT JOIN collection_tracks ct ON ct.collection_id = c.id
          LEFT JOIN tracks t ON t.id = ct.track_id
          GROUP BY c.id
-         ORDER BY c.name COLLATE NOCASE",
-    )?;
+         ORDER BY {} {}",
+        sort.order_clause(),
+        dir,
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
         Ok(CollectionRow {
             id: row.get(0)?,
@@ -692,6 +730,11 @@ pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionRow>> {
         result.push(row?);
     }
     Ok(result)
+}
+
+/// List all collections with track counts (name order).
+pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionRow>> {
+    list_collections_sorted(conn, CollectionSort::Name, true)
 }
 
 /// Search collections by name.
@@ -1820,6 +1863,82 @@ mod tests {
 
         // Adding again should not error or report a new membership.
         assert!(!add_track_to_collection(&conn, coll_id, track_id).unwrap());
+    }
+
+    #[test]
+    fn list_collections_sorted_orders_by_name_count_and_duration() {
+        let conn = db::open_memory().unwrap();
+        // Alpha: 1 track of 3 min; Beta: 2 tracks of 3 min (longer total).
+        let (alpha, _) = get_or_create_collection(&conn, "Alpha").unwrap();
+        let (beta, _) = get_or_create_collection(&conn, "Beta").unwrap();
+        let t1 = insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/one.mp3", "One", Some(1)),
+            None,
+            None,
+        )
+        .unwrap();
+        let t2 = insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/two.mp3", "Two", Some(2)),
+            None,
+            None,
+        )
+        .unwrap();
+        let t3 = insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/three.mp3", "Three", Some(3)),
+            None,
+            None,
+        )
+        .unwrap();
+        add_track_to_collection(&conn, alpha, t1).unwrap();
+        add_track_to_collection(&conn, beta, t2).unwrap();
+        add_track_to_collection(&conn, beta, t3).unwrap();
+
+        let by_name = list_collections_sorted(&conn, CollectionSort::Name, true).unwrap();
+        assert_eq!(by_name[0].name, "Alpha");
+
+        let by_count = list_collections_sorted(&conn, CollectionSort::TrackCount, false).unwrap();
+        assert_eq!(by_count[0].name, "Beta");
+
+        let by_duration =
+            list_collections_sorted(&conn, CollectionSort::Duration, false).unwrap();
+        assert_eq!(by_duration[0].name, "Beta");
+        assert_eq!(by_duration[0].total_duration_ms, 2 * 180_000);
+
+        // Ascending reverses the order.
+        let by_count_asc =
+            list_collections_sorted(&conn, CollectionSort::TrackCount, true).unwrap();
+        assert_eq!(by_count_asc[0].name, "Alpha");
+    }
+
+    #[test]
+    fn list_albums_sorts_by_format() {
+        let conn = db::open_memory().unwrap();
+        let (flac_album, _) =
+            get_or_create_album(&conn, "Flac Album", Some("Artist"), None, None, 1).unwrap();
+        let (mp3_album, _) =
+            get_or_create_album(&conn, "Mp3 Album", Some("Artist"), None, None, 1).unwrap();
+        let mut flac_track = test_track_with("/test/a.flac", "A", Some(1));
+        flac_track.file_format = AudioFormat::Flac;
+        insert_track(&conn, no_root(), &flac_track, Some(flac_album), None).unwrap();
+        insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/b.mp3", "B", Some(1)),
+            Some(mp3_album),
+            None,
+        )
+        .unwrap();
+
+        let asc = list_albums(&conn, no_root(), AlbumSort::Format, true, 0, 10).unwrap();
+        assert_eq!(asc[0].formats, "flac");
+        let desc = list_albums(&conn, no_root(), AlbumSort::Format, false, 0, 10).unwrap();
+        assert_eq!(desc[0].formats, "mp3");
     }
 
     #[test]

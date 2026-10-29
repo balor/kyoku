@@ -159,9 +159,13 @@ impl PickCollectionPopup {
         self.visible_entries().len()
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// Render the popup; returns the `[x]` close-button rect so callers can
+    /// route mouse clicks as Esc. `closable` controls whether the button is
+    /// drawn at all (off in the import wizard until it gets mouse support).
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, closable: bool) -> Rect {
         let content = vec![Line::from("")];
-        let inner = popup::render_popup(frame, area, theme, &self.title, &content, 70, 18);
+        let layout = popup::render_popup(frame, area, theme, &self.title, &content, 70, 18, closable);
+        let inner = layout.inner;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -248,6 +252,7 @@ impl PickCollectionPopup {
         }
         let p = Paragraph::new(lines);
         frame.render_widget(p, chunks[2]);
+        layout.close
     }
 }
 

@@ -41,7 +41,8 @@ pub enum OrganizeView {
 /// pinned footer.
 /// Render the popup and return the viewport-aware `max_scroll` so the caller
 /// can clamp its own scroll state inside `handle_key` (preventing runaway
-/// counters when the user keeps pressing `j` at the bottom of the list).
+/// counters when the user keeps pressing `j` at the bottom of the list),
+/// plus the `[x]` close-button rect for mouse clicks.
 pub fn render(
     frame: &mut Frame,
     area: Rect,
@@ -52,7 +53,7 @@ pub fn render(
     title: &str,
     hint: &str,
     width_pct: u16,
-) -> usize {
+) -> (usize, Rect) {
     let blocked = plan.prune_blocked_reason.as_deref();
     let all_lines = match view {
         OrganizeView::Summary => {
@@ -108,7 +109,7 @@ pub fn render(
         title.to_string()
     };
 
-    let inner = popup::render_popup(
+    let layout = popup::render_popup(
         frame,
         area,
         theme,
@@ -116,7 +117,9 @@ pub fn render(
         &[],
         width_pct,
         popup_height,
+        true,
     );
+    let inner = layout.inner;
 
     // Split inner into scrollable content + pinned footer.
     let chunks = Layout::default()
@@ -140,7 +143,7 @@ pub fn render(
         .style(Style::default().fg(theme.fg));
     frame.render_widget(footer_p, chunks[1]);
 
-    max_scroll
+    (max_scroll, layout.close)
 }
 
 fn pluralize(count: usize, singular: &str, plural: &str) -> String {

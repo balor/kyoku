@@ -6,7 +6,19 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::themes::Theme;
 
+/// What a rendered popup occupies: the inner content area and the `[x]`
+/// close button overlaid on the top-right border (zero rect when the popup
+/// was rendered non-closable).
+pub struct PopupLayout {
+    pub inner: Rect,
+    pub close: Rect,
+}
+
 /// Render a centered popup overlay with a title and content.
+///
+/// When `closable` is set, a `[x]` button is drawn on the top border and its
+/// rect returned so mouse clicks can be routed as Esc. Pass `false` for
+/// transient or not-yet-mouse-aware popups so they don't show a dead button.
 pub fn render_popup(
     frame: &mut Frame,
     area: Rect,
@@ -15,7 +27,8 @@ pub fn render_popup(
     content: &[Line<'_>],
     width_pct: u16,
     height: u16,
-) -> Rect {
+    closable: bool,
+) -> PopupLayout {
     let popup_area = centered_rect(width_pct, height, area);
 
     frame.render_widget(Clear, popup_area);
@@ -37,7 +50,19 @@ pub fn render_popup(
     let p = Paragraph::new(content.to_vec()).style(Style::default().fg(theme.fg));
     frame.render_widget(p, inner);
 
-    inner
+    let close = if closable && popup_area.width >= 8 {
+        let rect = Rect::new(popup_area.right().saturating_sub(5), popup_area.y, 4, 1);
+        let button = Paragraph::new(Span::styled(
+            " [x]",
+            Style::default().fg(theme.fg_muted).bg(theme.bg_alt),
+        ));
+        frame.render_widget(button, rect);
+        rect
+    } else {
+        Rect::default()
+    };
+
+    PopupLayout { inner, close }
 }
 
 fn centered_rect(width_pct: u16, height: u16, area: Rect) -> Rect {
@@ -61,4 +86,43 @@ fn centered_rect(width_pct: u16, height: u16, area: Rect) -> Rect {
         .split(vertical[1]);
 
     horizontal[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::tui::themes::theme_by_name;
+
+    #[test]
+    fn closable_popup_reports_close_button_on_top_border() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let theme = theme_by_name("tokyo-night");
+        let mut layout_close = Rect::default();
+        terminal
+            .draw(|frame| {
+                let layout = render_popup(frame, frame.area(), theme, "T", &[], 50, 10, true);
+                layout_close = layout.close;
+            })
+            .unwrap();
+        // Popup is 40x10 centered in 80x24 → origin (20, 7). Close button
+        // sits on the top border row ending one column inside the right edge.
+        assert_eq!(layout_close, Rect::new(55, 7, 4, 1));
+    }
+
+    #[test]
+    fn non_closable_popup_reports_no_close_button() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let theme = theme_by_name("tokyo-night");
+        let mut layout_close = Rect::new(1, 1, 1, 1);
+        terminal
+            .draw(|frame| {
+                let layout = render_popup(frame, frame.area(), theme, "T", &[], 50, 10, false);
+                layout_close = layout.close;
+            })
+            .unwrap();
+        assert_eq!(layout_close, Rect::default());
+    }
 }

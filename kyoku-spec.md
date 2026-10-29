@@ -376,6 +376,12 @@ theme = "tokyo-night"
 # Render album cover previews in album detail.
 show_cover_preview = true
 
+# Capture mouse events in the TUI: wheel scrolling, click-to-select,
+# double-click to open, clickable column headers and status-bar shortcuts.
+# While enabled, native terminal text selection requires Shift+drag —
+# set to false to keep plain selection.
+mouse = true
+
 [player]
 # Optional. Full argv template for the external player, e.g.
 #   command = ["mpv", "--playlist={playlist}"]
@@ -855,6 +861,28 @@ Note: `[loose]` is a virtual entry that groups all tracks without an album. It a
 - Status bar along the bottom of every view lists the keys valid there
 - `?` / F1 opens a searchable help overlay with the full binding map
 
+#### Mouse support
+
+The TUI is keyboard-first but mouse-aware (crossterm mouse capture;
+`ui.mouse = false` disables it — with capture on, terminal text selection
+needs Shift+drag). Behaviors:
+
+- **Wheel** scrolls the focused list (3 rows per notch).
+- **Click** selects a row; **double-click** opens it (album/collection →
+  detail view, track → tag editor).
+- **Column headers** sort: click switches the sort column, clicking the
+  active column toggles direction (album list: Artist/Album/Year/Tracks/Fmt;
+  collections: Name/Tracks/Duration). Same behavior as the `s`/`S` keys.
+- **Status bar** hints are clickable and dispatch their labeled key.
+- **Header chrome**: clicking the `[Albums ▸ Collections]` indicator switches
+  views; clicking the `Inbox: N new` badge opens the import wizard.
+- **Popups** show an `[x]` button on the top border that acts as Esc
+  (cancel/close). The global-search overlay also closes when clicking
+  outside it.
+- Clicking the search bar focuses it; clicking into a list unfocuses it.
+
+The import wizard and tag editor are keyboard-only for now.
+
 **Tag Editor View** (triggered by `e` on a track/album)
 - Inline field editing
 - Tab between fields
@@ -896,7 +924,8 @@ Library Browser:
   Enter              Open album detail
   i                  Start import wizard
   O                  Organize (preview → d for details → Enter apply)
-  s / S              Cycle sort key (artist, album, year, tracks) / toggle direction
+  s / S              Cycle sort key (artist, album, year, tracks, format) /
+                     toggle direction
   p                  Play marked albums (else cursor album); on the
                      [loose] row: play all loose tracks
   a                  Add to collection
@@ -922,6 +951,7 @@ Collections:
   R                  Rename collection
   O                  Organize all collections (summary/details popup)
   p / P              Play marked collections (else cursor)
+  s / S              Cycle sort key (name, tracks, duration) / toggle direction
   e                  Edit tags
   d                  Delete collection (confirms)
 

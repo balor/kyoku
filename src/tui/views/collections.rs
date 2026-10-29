@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use crate::config::Settings;
 use crate::core::organizer::{self, DeleteCollectionPlan, remove_empty_parents};
 use crate::core::pruner;
-use crate::db::queries::{self, CollectionRow, TrackRow};
+use crate::db::queries::{self, CollectionRow, CollectionSort, TrackRow};
 use crate::error::Result;
 use crate::tui::keybindings as keys;
 use crate::tui::selection::Selection;
@@ -26,6 +26,7 @@ pub enum CollectionsAction {
     None,
     OpenCollection(i64),
     Refresh,
+    SortChanged,
     OrganizeAll,
 }
 
@@ -59,6 +60,8 @@ pub struct CollectionsView {
     pub collections: Vec<CollectionRow>,
     pub selected: usize,
     pub list_scroll_offset: usize,
+    pub sort: CollectionSort,
+    pub sort_ascending: bool,
     pub organize_plan: Option<crate::core::organizer::OrganizePlan>,
     pub organize_scroll: usize,
     pub organize_max_scroll: usize,
@@ -66,6 +69,12 @@ pub struct CollectionsView {
     pub selection: Selection,
     pub notice: Option<String>,
     mode: InputMode,
+    /// Table area from the last render, for mouse hit-testing.
+    pub table_area: Rect,
+    /// Sortable column-header rects from the last render (mouse clicks).
+    pub header_sorts: Vec<(Rect, CollectionSort)>,
+    /// `[x]` close-button rect of the currently-open popup, if any.
+    pub modal_close: Rect,
 }
 
 impl Default for CollectionsView {
@@ -74,6 +83,8 @@ impl Default for CollectionsView {
             collections: Vec::new(),
             selected: 0,
             list_scroll_offset: 0,
+            sort: CollectionSort::Name,
+            sort_ascending: true,
             organize_plan: None,
             organize_scroll: 0,
             organize_max_scroll: 0,
@@ -81,6 +92,9 @@ impl Default for CollectionsView {
             selection: Selection::default(),
             notice: None,
             mode: InputMode::Normal,
+            table_area: Rect::default(),
+            header_sorts: Vec::new(),
+            modal_close: Rect::default(),
         }
     }
 }
@@ -96,7 +110,7 @@ impl CollectionsView {
                 queries::list_collections(conn)?
             }
         } else {
-            queries::list_collections(conn)?
+            queries::list_collections_sorted(conn, self.sort, self.sort_ascending)?
         };
         if self.collections.is_empty() {
             self.selected = 0;
@@ -108,6 +122,57 @@ impl CollectionsView {
 
     pub fn has_popup(&self) -> bool {
         !matches!(self.mode, InputMode::Normal) || self.organize_plan.is_some()
+    }
+
+    /// If (x, y) hits a sortable column header, switch the sort to that
+    /// column — clicking the already-active column toggles direction — and
+    /// return true so the caller reloads the list.
+    pub fn sort_header_at(&mut self, x: u16, y: u16) -> bool {
+        let hit = self
+            .header_sorts
+            .iter()
+            .find(|(rect, _)| rect.contains(ratatui::layout::Position::new(x, y)));
+        let Some((_, sort)) = hit else {
+            return false;
+        };
+        let sort = *sort;
+        if self.sort == sort {
+            self.sort_ascending = !self.sort_ascending;
+        } else {
+            self.sort = sort;
+            self.sort_ascending = true;
+        }
+        true
+    }
+
+    /// Move the cursor `delta` rows (mouse wheel). Rendering recomputes the
+    /// scroll offset to keep the cursor visible.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let count = self.collections.len();
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+    }
+
+    /// Select the list row at terminal row `y`. Returns true when a data row
+    /// was hit (false for border/header/out-of-range clicks).
+    pub fn select_at_y(&mut self, y: u16) -> bool {
+        // Rows render below the table's top border and header row.
+        let header_rows = 2;
+        let count = self.collections.len();
+        match crate::tui::mouse::row_at_y(
+            self.table_area,
+            header_rows,
+            self.list_scroll_offset,
+            y,
+        ) {
+            Some(row) if row < count => {
+                self.selected = row;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn handle_key(
@@ -315,6 +380,17 @@ impl CollectionsView {
             return CollectionsAction::OrganizeAll;
         }
 
+        if key.code == KeyCode::Char('s') {
+            self.sort = self.sort.next();
+            self.sort_ascending = true;
+            return CollectionsAction::SortChanged;
+        }
+
+        if key.code == KeyCode::Char('S') {
+            self.sort_ascending = !self.sort_ascending;
+            return CollectionsAction::SortChanged;
+        }
+
         // p/P — play marked collections (list order) or the one under the
         // cursor, in each collection's own track order.
         if keys::is_play(&key) || keys::is_play_scope(&key) {
@@ -481,6 +557,9 @@ impl CollectionsView {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.table_area = area;
+        self.modal_close = Rect::default();
+        self.header_sorts.clear();
         if self.collections.is_empty() {
             let text = "No collections yet. Press 'n' to create one.";
             let line_w = text.chars().count() as u16;
@@ -527,11 +606,35 @@ impl CollectionsView {
             rows.push(row.style(track_table::row_style(theme, i, is_selected)));
         }
 
+        // Mark the active sort column directly in its header, matching the
+        // library view: ▲ = ascending, ▼ = descending.
+        let arrow = if self.sort_ascending { "▲" } else { "▼" };
+        let header_cell = |label: &str, sort_for: CollectionSort, right_width: Option<usize>| {
+            let active = sort_for == self.sort;
+            let text = if active {
+                format!("{} {}", label, arrow)
+            } else {
+                label.to_string()
+            };
+            let text = match right_width {
+                Some(w) => format!("{:>width$}", text, width = w),
+                None => text,
+            };
+            let style = if active {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(theme.accent)
+            };
+            Cell::from(Span::styled(text, style))
+        };
         let header = Row::new(vec![
             Cell::from(" "),
-            track_table::header_cell("Collection", theme),
-            track_table::count_header_cell("Tracks", theme),
-            track_table::duration_header_cell("Duration", theme),
+            header_cell("Collection", CollectionSort::Name, None),
+            // Widths mirror the right-aligned data cells (COUNT_WIDTH / DURATION_WIDTH).
+            header_cell("Tracks", CollectionSort::TrackCount, Some(8)),
+            header_cell("Duration", CollectionSort::Duration, Some(10)),
         ])
         .style(Style::default().add_modifier(Modifier::BOLD));
 
@@ -545,13 +648,32 @@ impl CollectionsView {
 
         frame.render_widget(table, area);
 
+        // Record sortable header rects for mouse clicks. Mirrors the Table
+        // widget's own layout (same width constraints, default flex, 1-column
+        // spacing) applied to the header row below the table's top border.
+        let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        let cols = Layout::horizontal(track_table::collection_list_widths())
+            .spacing(1)
+            .split(header_row);
+        for (idx, sort) in [
+            (1, CollectionSort::Name),
+            (2, CollectionSort::TrackCount),
+            (3, CollectionSort::Duration),
+        ] {
+            if let Some(rect) = cols.get(idx) {
+                self.header_sorts.push((*rect, sort));
+            }
+        }
+
         // Render input overlay if creating
         if let InputMode::Creating(input) = &self.mode {
             use crate::tui::widgets::popup;
             use ratatui::text::Line;
             let content = vec![Line::from("")];
-            let inner = popup::render_popup(frame, area, theme, "New Collection", &content, 50, 5);
-            input.render(frame, inner, theme);
+            let layout =
+                popup::render_popup(frame, area, theme, "New Collection", &content, 50, 5, true);
+            input.render(frame, layout.inner, theme);
+            self.modal_close = layout.close;
         }
 
         // Render input overlay if renaming
@@ -559,17 +681,18 @@ impl CollectionsView {
             use crate::tui::widgets::popup;
             use ratatui::text::Line;
             let content = vec![Line::from("")];
-            let inner =
-                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5);
-            input.render(frame, inner, theme);
+            let layout =
+                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5, true);
+            input.render(frame, layout.inner, theme);
+            self.modal_close = layout.close;
         }
 
         // Render delete confirmation widget
         if let InputMode::ConfirmDelete { widget, .. } = &self.mode {
-            widget.render(frame, area, theme);
+            self.modal_close = widget.render(frame, area, theme);
         }
         if let InputMode::ConfirmBatchDelete { widget, .. } = &self.mode {
-            widget.render(frame, area, theme);
+            self.modal_close = widget.render(frame, area, theme);
         }
 
         // Organize popup
@@ -593,7 +716,7 @@ impl CollectionsView {
                     85,
                 )
             };
-            self.organize_max_scroll = organize_popup::render(
+            let (max_scroll, close) = organize_popup::render(
                 frame,
                 area,
                 theme,
@@ -604,6 +727,8 @@ impl CollectionsView {
                 hint,
                 width,
             );
+            self.organize_max_scroll = max_scroll;
+            self.modal_close = close;
         }
     }
 
@@ -652,6 +777,10 @@ pub struct CollectionDetailView {
     rename_input: Option<TextInput>,
     pub selection: Selection,
     pending_delete: Option<(pruner::DeletePlan, ConfirmDelete)>,
+    /// Track-table area from the last render, for mouse hit-testing.
+    pub track_area: Rect,
+    /// `[x]` close-button rect of the currently-open popup, if any.
+    pub modal_close: Rect,
 }
 
 struct RemoveTrackConfirm {
@@ -680,6 +809,8 @@ impl Default for CollectionDetailView {
             rename_input: None,
             selection: Selection::default(),
             pending_delete: None,
+            track_area: Rect::default(),
+            modal_close: Rect::default(),
         }
     }
 }
@@ -723,6 +854,31 @@ impl CollectionDetailView {
             || self.rename_input.is_some()
             || self.organize_plan.is_some()
             || self.pending_delete.is_some()
+    }
+
+    /// Move the cursor `delta` rows (mouse wheel). Rendering recomputes the
+    /// scroll offset to keep the cursor visible.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let count = self.filtered_indices().len();
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+    }
+
+    /// Select the track at terminal row `y`. Returns true when a data row
+    /// was hit (false for header/out-of-range clicks).
+    pub fn select_at_y(&mut self, y: u16) -> bool {
+        // Rows render below the table's single header row.
+        let header_rows = 1;
+        let count = self.filtered_indices().len();
+        match crate::tui::mouse::row_at_y(self.track_area, header_rows, self.scroll_offset, y) {
+            Some(row) if row < count => {
+                self.selected = row;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Reload tracks, preserving cursor position (clamped to filtered list).
@@ -1119,6 +1275,7 @@ impl CollectionDetailView {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.modal_close = Rect::default();
         let chunks = ratatui::layout::Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
             .constraints([
@@ -1155,6 +1312,7 @@ impl CollectionDetailView {
         let visible = self.filtered_indices();
         let total = visible.len();
         let visible_height = chunks[1].height.saturating_sub(1) as usize;
+        self.track_area = chunks[1];
         self.scroll_offset = crate::tui::views::library::compute_scroll_offset(
             self.selected,
             self.scroll_offset,
@@ -1277,19 +1435,20 @@ impl CollectionDetailView {
         if let Some(input) = &self.rename_input {
             use crate::tui::widgets::popup;
             let content = vec![Line::from("")];
-            let inner =
-                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5);
-            input.render(frame, inner, theme);
+            let layout =
+                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5, true);
+            input.render(frame, layout.inner, theme);
+            self.modal_close = layout.close;
         }
 
         // Confirmation popup for removing a track
         if let Some(state) = &self.confirm_remove {
-            state.widget.render(frame, area, theme);
+            self.modal_close = state.widget.render(frame, area, theme);
         }
 
         // Delete-confirm popup (batch/track delete)
         if let Some((_, popup)) = &self.pending_delete {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Organize preview popup
@@ -1323,7 +1482,7 @@ impl CollectionDetailView {
                     85,
                 )
             };
-            self.organize_max_scroll = organize_popup::render(
+            let (max_scroll, close) = organize_popup::render(
                 frame,
                 area,
                 theme,
@@ -1334,6 +1493,8 @@ impl CollectionDetailView {
                 hint,
                 width,
             );
+            self.organize_max_scroll = max_scroll;
+            self.modal_close = close;
         }
     }
 }

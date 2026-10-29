@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
+use ratatui::layout::{Alignment, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
@@ -52,6 +52,12 @@ pub struct LibraryView {
     pub selection: Selection,
     /// Pending delete — built by `d` and consumed by the confirm popup.
     pub pending_delete: Option<(pruner::DeletePlan, ConfirmDelete)>,
+    /// Table area from the last render, for mouse hit-testing.
+    pub table_area: Rect,
+    /// Sortable column-header rects from the last render (mouse clicks).
+    pub header_sorts: Vec<(Rect, AlbumSort)>,
+    /// `[x]` close-button rect of the currently-open popup, if any.
+    pub modal_close: Rect,
 }
 
 impl Default for LibraryView {
@@ -72,6 +78,9 @@ impl Default for LibraryView {
             notice: None,
             selection: Selection::default(),
             pending_delete: None,
+            table_area: Rect::default(),
+            header_sorts: Vec::new(),
+            modal_close: Rect::default(),
         }
     }
 }
@@ -120,6 +129,52 @@ impl LibraryView {
         self.add_to_collection.is_some()
             || self.organize_plan.is_some()
             || self.pending_delete.is_some()
+    }
+
+    /// If (x, y) hits a sortable column header, switch the sort to that
+    /// column — clicking the already-active column toggles direction — and
+    /// return true so the caller reloads the list.
+    pub fn sort_header_at(&mut self, x: u16, y: u16) -> bool {
+        let hit = self
+            .header_sorts
+            .iter()
+            .find(|(rect, _)| rect.contains(ratatui::layout::Position::new(x, y)));
+        let Some((_, sort)) = hit else {
+            return false;
+        };
+        let sort = *sort;
+        if self.sort == sort {
+            self.sort_ascending = !self.sort_ascending;
+        } else {
+            self.sort = sort;
+            self.sort_ascending = true;
+        }
+        true
+    }
+
+    /// Move the cursor `delta` rows (mouse wheel). Rendering recomputes the
+    /// scroll offset to keep the cursor visible.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let count = self.item_count();
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+    }
+
+    /// Select the list row at terminal row `y`. Returns true when a data row
+    /// was hit (false for border/header/out-of-range clicks).
+    pub fn select_at_y(&mut self, y: u16) -> bool {
+        // Rows render below the table's top border and header row.
+        let header_rows = 2;
+        let count = self.item_count();
+        match crate::tui::mouse::row_at_y(self.table_area, header_rows, self.scroll_offset, y) {
+            Some(row) if row < count => {
+                self.selected = row;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn handle_key(
@@ -423,6 +478,9 @@ impl LibraryView {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.table_area = area;
+        self.modal_close = Rect::default();
+        self.header_sorts.clear();
         if self.item_count() == 0 {
             let text = "No albums yet. Press 'i' to import.";
             let line_w = text.chars().count() as u16;
@@ -493,7 +551,7 @@ impl LibraryView {
 
         // Mark the active sort column directly in its header instead of
         // burning a screen row on a `[sort: ...]` indicator. ▲ = ascending,
-        // ▼ = descending. The "Fmt" column is not sortable.
+        // ▼ = descending.
         let arrow = if self.sort_ascending { "▲" } else { "▼" };
         let header_cell = |label: &str, sort_for: Option<AlbumSort>| {
             let active = sort_for == Some(self.sort);
@@ -522,7 +580,7 @@ impl LibraryView {
             header_cell("Album", Some(AlbumSort::Album)),
             header_cell("Year", Some(AlbumSort::Year)),
             header_cell("Tracks", Some(AlbumSort::TrackCount)),
-            header_cell("Fmt", None),
+            header_cell("Fmt", Some(AlbumSort::Format)),
         ])
         .style(Style::default().add_modifier(Modifier::BOLD))
         .bottom_margin(0);
@@ -537,14 +595,34 @@ impl LibraryView {
 
         frame.render_widget(table, area);
 
+        // Record sortable header rects for mouse clicks. Mirrors the Table
+        // widget's own layout: horizontal split with the same width
+        // constraints, default flex (start) and 1-column spacing, applied to
+        // the header row just below the table's top border.
+        let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        let cols = Layout::horizontal(track_table::album_list_widths())
+            .spacing(1)
+            .split(header_row);
+        for (idx, sort) in [
+            (1, AlbumSort::Artist),
+            (2, AlbumSort::Album),
+            (3, AlbumSort::Year),
+            (4, AlbumSort::TrackCount),
+            (5, AlbumSort::Format),
+        ] {
+            if let Some(rect) = cols.get(idx) {
+                self.header_sorts.push((*rect, sort));
+            }
+        }
+
         // Add-to-collection popup overlay
         if let Some(popup) = &self.add_to_collection {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Delete-confirm popup overlay
         if let Some((_, popup)) = &self.pending_delete {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Organize preview popup
@@ -565,7 +643,7 @@ impl LibraryView {
                     85,
                 )
             };
-            self.organize_max_scroll = organize_popup::render(
+            let (max_scroll, close) = organize_popup::render(
                 frame,
                 area,
                 theme,
@@ -576,6 +654,8 @@ impl LibraryView {
                 hint,
                 width,
             );
+            self.organize_max_scroll = max_scroll;
+            self.modal_close = close;
         }
     }
 

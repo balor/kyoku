@@ -57,6 +57,10 @@ pub struct AlbumDetailView {
     notice: Option<(NoticeKind, String)>,
     pub selection: Selection,
     pending_delete: Option<(pruner::DeletePlan, ConfirmDelete)>,
+    /// Track-table area from the last render, for mouse hit-testing.
+    pub track_area: Rect,
+    /// `[x]` close-button rect of the currently-open popup, if any.
+    pub modal_close: Rect,
     /// Active "overwrite existing cover?" prompt. Shown after the user
     /// presses `C` on an album that already has a cover file on disk;
     /// confirming kicks off the CAA fetch, cancelling is a no-op.
@@ -142,6 +146,31 @@ impl AlbumDetailView {
             || self.organize_plan.is_some()
             || self.pending_delete.is_some()
             || self.pending_cover_overwrite.is_some()
+    }
+
+    /// Move the cursor `delta` rows (mouse wheel). Rendering recomputes the
+    /// scroll offset to keep the cursor visible.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let count = self.filtered_indices().len();
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+    }
+
+    /// Select the track at terminal row `y`. Returns true when a data row
+    /// was hit (false for header/out-of-range clicks).
+    pub fn select_at_y(&mut self, y: u16) -> bool {
+        // Rows render below the table's single header row.
+        let header_rows = 1;
+        let count = self.filtered_indices().len();
+        match crate::tui::mouse::row_at_y(self.track_area, header_rows, self.scroll_offset, y) {
+            Some(row) if row < count => {
+                self.selected = row;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_organize_plan(&mut self, plan: OrganizePlan) {
@@ -906,6 +935,7 @@ impl AlbumDetailView {
         covers: &mut CoverRegistry,
         show_cover: bool,
     ) {
+        self.modal_close = Rect::default();
         // Cover path, if any. `show_cover=false` (from the user's UI config)
         // drops the cover regardless of whether a file exists on disk —
         // useful for terminals where halfblock output renders as a blank gap.
@@ -960,6 +990,7 @@ impl AlbumDetailView {
             height: track_area_raw.height.saturating_sub(1),
             ..track_area_raw
         };
+        self.track_area = track_area;
 
         // Track table — iterate over filtered indices
         let visible = self.filtered_indices();
@@ -1065,23 +1096,25 @@ impl AlbumDetailView {
         if let Some(input) = &self.rename_input {
             use crate::tui::widgets::popup;
             let content = vec![Line::from("")];
-            let inner = popup::render_popup(frame, area, theme, "Rename Album", &content, 60, 5);
-            input.render(frame, inner, theme);
+            let layout =
+                popup::render_popup(frame, area, theme, "Rename Album", &content, 60, 5, true);
+            input.render(frame, layout.inner, theme);
+            self.modal_close = layout.close;
         }
 
         // Add-to-collection popup
         if let Some(popup) = &self.add_to_collection {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Delete-confirm popup
         if let Some((_, popup)) = &self.pending_delete {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Overwrite-cover confirm popup
         if let Some(popup) = &self.pending_cover_overwrite {
-            popup.render(frame, area, theme);
+            self.modal_close = popup.render(frame, area, theme);
         }
 
         // Organize preview popup
@@ -1105,7 +1138,7 @@ impl AlbumDetailView {
                     80,
                 )
             };
-            self.organize_max_scroll = organize_popup::render(
+            let (max_scroll, close) = organize_popup::render(
                 frame,
                 area,
                 theme,
@@ -1116,6 +1149,8 @@ impl AlbumDetailView {
                 hint,
                 width,
             );
+            self.organize_max_scroll = max_scroll;
+            self.modal_close = close;
         }
     }
 }

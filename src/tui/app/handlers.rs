@@ -99,7 +99,7 @@ impl App {
         self.process_library_action(action)
     }
 
-    fn process_library_action(
+    pub(super) fn process_library_action(
         &mut self,
         action: crate::tui::views::library::LibraryAction,
     ) -> AppAction {
@@ -209,6 +209,17 @@ impl App {
         }
     }
 
+    /// Reload the collections list honoring the active search filter.
+    /// Used after sort changes (keyboard `s`/`S` and header clicks).
+    pub(super) fn reload_collections(&mut self) {
+        let query = if self.search.value.is_empty() {
+            None
+        } else {
+            Some(self.search.value.clone())
+        };
+        self.collections.load(&self.conn, query.as_deref()).ok();
+    }
+
     pub(super) fn handle_collections_key(&mut self, key: KeyEvent) -> AppAction {
         if !self.collections.has_popup() && keys::is_tab_switch(&key) {
             self.switch_view(AppView::Library);
@@ -219,6 +230,10 @@ impl App {
             crate::tui::views::collections::CollectionsAction::None => AppAction::None,
             crate::tui::views::collections::CollectionsAction::OpenCollection(id) => {
                 self.switch_view(AppView::CollectionDetail { collection_id: id });
+                AppAction::None
+            }
+            crate::tui::views::collections::CollectionsAction::SortChanged => {
+                self.reload_collections();
                 AppAction::None
             }
             crate::tui::views::collections::CollectionsAction::Refresh => {

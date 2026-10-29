@@ -9,17 +9,35 @@ use crate::tui::themes::Theme;
 
 const VERSION: &str = concat!("kyoku v", env!("CARGO_PKG_VERSION"));
 
-pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, hints: &[(&str, &str)]) {
+/// Render the bottom status bar. Returns the clickable hint segments as
+/// `(rect, key label)` pairs so mouse clicks on a hint can be dispatched
+/// as the equivalent key press.
+pub fn render(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    hints: &[(&str, &str)],
+) -> Vec<(Rect, String)> {
     // Leading space: matches the 1-col left gutter used elsewhere (album
     // info panel, notice/path footer) so shortcut keys don't hug the
     // terminal edge. The Paragraph paints bg_alt across the full width,
     // so this is just visual padding, not a layout carve-out.
     let mut spans = vec![Span::raw(" ")];
+    let mut hit_regions = Vec::new();
+    let mut x = area.x + 1;
 
     for (i, (key, action)) in hints.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(theme.fg_muted)));
+            x += 3;
         }
+        // The clickable segment covers the key label plus its action text.
+        let w = key.width() as u16 + 1 + action.width() as u16;
+        if x >= area.right() {
+            break;
+        }
+        hit_regions.push((Rect::new(x, area.y, w.min(area.right() - x), 1), (*key).to_string()));
+        x += w;
         spans.push(Span::styled(
             *key,
             Style::default()
@@ -62,4 +80,6 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, hints: &[(&str, &str
             .alignment(ratatui::layout::Alignment::Right);
         frame.render_widget(version_p, split[1]);
     }
+
+    hit_regions
 }

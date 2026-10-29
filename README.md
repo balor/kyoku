@@ -47,6 +47,7 @@ None of these are damning critiques of beets — it's a different design point a
 - **Scriptable CLI** for common automation (`import`, `scan`, `organize`, `info`, `paths`, `setup`).
 - **Preview-first file operations** for moving, copying, deleting, and reorganizing music.
 - **External player hand-off** — play an album, a collection, a track, or a marked selection with one key (`p`/`P`) or with `kyoku play`. Auto-detects mpv, VLC, Celluloid, Haruna, Strawberry, Clementine, Audacious, DeaDBeeF, Amberol, Quod Libet on Linux, IINA, VLC, foobar2000, Swinsian, Cog, Music on macOS, and mpv, VLC, foobar2000 on Windows; falls back to the OS default handler.
+- **Mouse support** — wheel scrolling, click-to-select, double-click to open, clickable column headers (sort), status-bar shortcuts, and closeable popups.
 
 ---
 
@@ -121,6 +122,8 @@ kyoku             # launch the TUI — everything else lives in there
 ```
 
 The CLI subcommands (`import`, `scan`, `organize`, …) are there for scripting, but day-to-day use happens mostly in the TUI. MusicBrainz review/matching currently lives in the TUI import wizard; CLI import is a simpler as-is cataloging path. Run `kyoku --help` if you want to see the commands.
+
+The TUI is keyboard-first but mouse-aware: scroll wheels move the cursor, clicks select, double-clicks open, column headers sort, and every shortcut in the bottom status bar is clickable. Mouse capture means terminal text selection needs Shift+drag — set `ui.mouse = false` to turn capture off.
 
 Config lives at `$XDG_CONFIG_HOME/kyoku/config.toml`, or `~/.config/kyoku/config.toml` if that variable isn't set. The global `--config <path>` flag reads (or, for `kyoku setup`, writes) a different config file for one invocation — handy for keeping multiple libraries separate or testing config changes: `kyoku --config ~/alt/config.toml`. The database location is configurable during setup. Run `kyoku paths` to see the exact locations on your machine.
 

@@ -39,20 +39,12 @@ pub fn numeric_cell(value: impl Display) -> Cell<'static> {
     right_cell(value, NUMBER_WIDTH)
 }
 
-pub fn count_header_cell(label: impl Display, theme: &Theme) -> Cell<'static> {
-    right_header_cell(label, COUNT_WIDTH, theme)
-}
-
 pub fn count_cell(value: impl Display) -> Cell<'static> {
     right_cell(value, COUNT_WIDTH)
 }
 
 pub fn year_cell(value: impl Display) -> Cell<'static> {
     right_cell(value, YEAR_WIDTH)
-}
-
-pub fn duration_header_cell(label: impl Display, theme: &Theme) -> Cell<'static> {
-    right_header_cell(label, DURATION_WIDTH, theme)
 }
 
 pub fn duration_cell(value: impl Display) -> Cell<'static> {

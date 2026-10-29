@@ -13,6 +13,9 @@ impl App {
     pub fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
 
+        // Per-frame mouse hit regions get rebuilt by the renderers below.
+        self.mouse_areas.begin_frame();
+
         // Clear background
         let bg_block = Block::default().style(Style::default().bg(self.theme.bg));
         frame.render_widget(bg_block, area);
@@ -48,9 +51,22 @@ impl App {
         let rect = Rect::new(area.x + x, area.y + y, width, height);
         frame.render_widget(ratatui::widgets::Clear, rect);
         self.global_search.render(frame, rect, self.theme);
+        self.mouse_areas.global_search = rect;
+        // [x] on the top-right border — clicks route to Esc, which closes.
+        if rect.width >= 8 {
+            let close = Rect::new(rect.right().saturating_sub(5), rect.y, 4, 1);
+            let button = Paragraph::new(Span::styled(
+                " [x]",
+                Style::default()
+                    .fg(self.theme.fg_muted)
+                    .bg(self.theme.bg),
+            ));
+            frame.render_widget(button, close);
+            self.mouse_areas.modal_close = close;
+        }
     }
 
-    fn render_header(&self, frame: &mut Frame, area: Rect) {
+    fn render_header(&mut self, frame: &mut Frame, area: Rect) {
         let title = Span::styled(
             " kyoku ",
             Style::default()
@@ -58,11 +74,9 @@ impl App {
                 .add_modifier(Modifier::BOLD),
         );
 
+        let inbox_text = format!("Inbox: {} new ", self.inbox_count);
         let inbox = if self.inbox_count > 0 {
-            Span::styled(
-                format!("Inbox: {} new ", self.inbox_count),
-                Style::default().fg(self.theme.orange),
-            )
+            Span::styled(inbox_text.clone(), Style::default().fg(self.theme.orange))
         } else {
             Span::styled("", Style::default())
         };
@@ -78,9 +92,19 @@ impl App {
             .border_style(Style::default().fg(self.theme.border));
         let p = Paragraph::new(header).block(block);
         frame.render_widget(p, area);
+
+        // Record the inbox span's rect so clicks can open the import wizard.
+        // Sits after the " kyoku " title + one space (8 columns).
+        if self.inbox_count > 0 {
+            let x = area.x + 8;
+            let width = (inbox_text.len() as u16).min(area.width.saturating_sub(8));
+            if width > 0 {
+                self.mouse_areas.inbox = Rect::new(x, area.y, width, 1);
+            }
+        }
     }
 
-    fn render_search_bar(&self, frame: &mut Frame, area: Rect) {
+    fn render_search_bar(&mut self, frame: &mut Frame, area: Rect) {
         let tab_indicator = match self.view {
             AppView::Library => "[Albums > Collections]",
             AppView::Collections => "[Albums < Collections]",
@@ -104,6 +128,16 @@ impl App {
             Style::default().fg(self.theme.fg_muted),
         ));
         frame.render_widget(tab, chunks[1]);
+
+        self.mouse_areas.search_bar = chunks[0];
+        if !tab_indicator.is_empty() && chunks[1].width > 0 {
+            self.mouse_areas.tab_indicator = Rect::new(
+                chunks[1].x,
+                chunks[1].y,
+                (tab_indicator.len() as u16).min(chunks[1].width),
+                1,
+            );
+        }
     }
 
     fn render_library(&mut self, frame: &mut Frame, area: Rect) {
@@ -121,8 +155,9 @@ impl App {
         self.render_header(frame, chunks[0]);
         self.render_search_bar(frame, chunks[1]);
         self.library.render(frame, chunks[2], self.theme);
+        self.mouse_areas.modal_close = self.library.modal_close;
         self.library.render_detail_bar(frame, chunks[3], self.theme);
-        crate::tui::widgets::status_bar::render(
+        self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[4],
             self.theme,
@@ -155,9 +190,10 @@ impl App {
         self.render_header(frame, chunks[0]);
         self.render_search_bar(frame, chunks[1]);
         self.collections.render(frame, chunks[2], self.theme);
+        self.mouse_areas.modal_close = self.collections.modal_close;
         self.collections
             .render_detail_bar(frame, chunks[3], self.theme);
-        crate::tui::widgets::status_bar::render(
+        self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[4],
             self.theme,
@@ -167,6 +203,7 @@ impl App {
                 ("O", "organize all"),
                 ("p", "play"),
                 ("d", "delete"),
+                ("s", "sort"),
                 ("Tab", "albums"),
                 ("?", "keybinds"),
                 ("q", "quit"),
@@ -185,6 +222,7 @@ impl App {
             .split(area);
 
         self.search.render(frame, chunks[0], self.theme);
+        self.mouse_areas.search_bar = chunks[0];
         self.album_detail.render(
             frame,
             chunks[1],
@@ -192,7 +230,8 @@ impl App {
             &mut self.covers,
             self.settings.ui.show_cover_preview,
         );
-        crate::tui::widgets::status_bar::render(
+        self.mouse_areas.modal_close = self.album_detail.modal_close;
+        self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[2],
             self.theme,
@@ -222,9 +261,11 @@ impl App {
             .split(area);
 
         self.search.render(frame, chunks[0], self.theme);
+        self.mouse_areas.search_bar = chunks[0];
         self.collection_detail
             .render(frame, chunks[1], self.theme);
-        crate::tui::widgets::status_bar::render(
+        self.mouse_areas.modal_close = self.collection_detail.modal_close;
+        self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[2],
             self.theme,
@@ -242,7 +283,7 @@ impl App {
         );
     }
 
-    fn render_import(&self, frame: &mut Frame, area: Rect) {
+    fn render_import(&mut self, frame: &mut Frame, area: Rect) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -255,11 +296,12 @@ impl App {
 
         // Cancel-confirmation popup overlays the import view.
         if let Some(state) = &self.import.confirm_cancel {
-            state.popup.render(frame, chunks[0], self.theme);
+            self.mouse_areas.modal_close = state.popup.render(frame, chunks[0], self.theme);
         }
 
         let hints = self.import.status_hints();
-        crate::tui::widgets::status_bar::render(frame, chunks[1], self.theme, &hints);
+        self.mouse_areas.status_hints =
+            crate::tui::widgets::status_bar::render(frame, chunks[1], self.theme, &hints);
     }
 
     fn render_editor(&mut self, frame: &mut Frame, area: Rect) {
@@ -273,9 +315,9 @@ impl App {
 
         self.editor.render(frame, chunks[0], self.theme);
         if let Some(popup) = &self.editor.pending_discard {
-            popup.render(frame, chunks[0], self.theme);
+            self.mouse_areas.modal_close = popup.render(frame, chunks[0], self.theme);
         }
-        crate::tui::widgets::status_bar::render(
+        self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[1],
             self.theme,
@@ -288,6 +330,6 @@ impl App {
     }
 
     fn render_help_overlay(&mut self, frame: &mut Frame, area: Rect) {
-        self.help.render(frame, area, self.theme);
+        self.mouse_areas.modal_close = self.help.render(frame, area, self.theme);
     }
 }

@@ -180,6 +180,13 @@ pub struct UiSettings {
     /// terminals show a blank gap where the cover should be).
     #[serde(default = "default_true")]
     pub show_cover_preview: bool,
+
+    /// Capture mouse events in the TUI (wheel scrolling, click-to-select,
+    /// double-click to open). While enabled, native terminal text selection
+    /// requires holding Shift in most terminals — set to `false` if you'd
+    /// rather keep plain selection.
+    #[serde(default = "default_true")]
+    pub mouse: bool,
 }
 
 // Default value functions
@@ -352,6 +359,7 @@ impl Default for UiSettings {
         Self {
             theme: default_theme(),
             show_cover_preview: true,
+            mouse: true,
         }
     }
 }
@@ -364,6 +372,7 @@ mod tests {
     fn test_default_settings() {
         let settings = Settings::default();
         assert_eq!(settings.ui.theme, "tokyo-night");
+        assert!(settings.ui.mouse);
         assert_eq!(settings.import.auto_match_threshold, 0.85);
         assert_eq!(settings.import.match_candidates, 5);
     }
@@ -401,6 +410,7 @@ write_tags = false
 
 [ui]
 theme = "kanagawa"
+mouse = false
 "#;
         let settings: Settings = toml::from_str(toml).unwrap();
         assert_eq!(settings.library.music_dir, PathBuf::from("/data/music"));
@@ -409,6 +419,7 @@ theme = "kanagawa"
         assert_eq!(settings.import.match_candidates, 3);
         assert!(!settings.tagging.write_tags);
         assert_eq!(settings.ui.theme, "kanagawa");
+        assert!(!settings.ui.mouse);
     }
 
     #[test]

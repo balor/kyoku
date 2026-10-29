@@ -1,19 +1,21 @@
 //! Top-level `App` state and entry points. The detailed handling lives in
 //! sibling submodules — `handlers` owns key/action processing and navigation,
-//! `render` owns every draw call.
+//! `mouse` owns mouse dispatch, `render` owns every draw call.
 
 mod handlers;
+mod mouse;
 mod render;
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use rusqlite::Connection;
 
 use crate::config::Settings;
 use crate::db::queries;
 
 use super::keybindings as keys;
+use super::mouse::MouseAreas;
 use super::themes::Theme;
 use super::views::collections::{CollectionDetailView, CollectionsView};
 use super::views::detail::AlbumDetailView;
@@ -71,6 +73,11 @@ pub struct App {
     /// Session-wide cover-art renderer — one picker + per-path protocol
     /// cache shared across every view that shows album art.
     pub covers: CoverRegistry,
+
+    /// Mouse hit regions refreshed every render.
+    pub mouse_areas: MouseAreas,
+    /// Last left-click `(time, column, row)` for double-click detection.
+    last_click: Option<(Instant, u16, u16)>,
 }
 
 impl App {
@@ -102,6 +109,9 @@ impl App {
             editor_return_to: None,
 
             covers: CoverRegistry::new(),
+
+            mouse_areas: MouseAreas::default(),
+            last_click: None,
         };
 
         // Initial data load
@@ -112,10 +122,14 @@ impl App {
     }
 
     pub fn handle_event(&mut self, event: Event) -> AppAction {
-        let Event::Key(key) = event else {
-            return AppAction::None;
-        };
+        match event {
+            Event::Key(key) => self.handle_key_event(key),
+            Event::Mouse(mouse) if self.settings.ui.mouse => self.handle_mouse(mouse),
+            _ => AppAction::None,
+        }
+    }
 
+    fn handle_key_event(&mut self, key: KeyEvent) -> AppAction {
         // Skip key release events
         if key.kind != event::KeyEventKind::Press {
             return AppAction::None;

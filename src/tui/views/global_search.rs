@@ -33,6 +33,8 @@ pub struct GlobalSearchView {
     pub results: Vec<GlobalResult>,
     pub selected: usize,
     pub scroll_offset: usize,
+    /// Results-list area from the last render, for mouse hit-testing.
+    pub results_area: Rect,
 }
 
 impl Default for GlobalSearchView {
@@ -44,6 +46,7 @@ impl Default for GlobalSearchView {
             results: Vec::new(),
             selected: 0,
             scroll_offset: 0,
+            results_area: Rect::default(),
         }
     }
 }
@@ -101,6 +104,29 @@ impl GlobalSearchView {
             self.execute(conn, music_dir);
         }
         GlobalSearchAction::None
+    }
+
+    /// Move the cursor `delta` rows (mouse wheel). Rendering recomputes the
+    /// scroll offset to keep the cursor visible.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let count = self.results.len();
+        if count == 0 {
+            return;
+        }
+        self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+    }
+
+    /// Select the result at terminal row `y`. Returns true when a result row
+    /// was hit (false for out-of-range clicks).
+    pub fn select_at_y(&mut self, y: u16) -> bool {
+        let count = self.results.len();
+        match crate::tui::mouse::row_at_y(self.results_area, 0, self.scroll_offset, y) {
+            Some(row) if row < count => {
+                self.selected = row;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn execute(&mut self, conn: &Connection, music_dir: &std::path::Path) {
@@ -185,6 +211,7 @@ impl GlobalSearchView {
     }
 
     fn render_results(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.results_area = area;
         let visible_height = area.height as usize;
         self.scroll_offset = crate::tui::views::library::compute_scroll_offset(
             self.selected,

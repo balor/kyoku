@@ -742,7 +742,7 @@ impl ImportView {
         if let Some(input) = &self.mbid_input {
             use crate::tui::widgets::popup;
             let content = vec![Line::from("")];
-            let popup_inner = popup::render_popup(
+            let layout = popup::render_popup(
                 frame,
                 area,
                 theme,
@@ -750,13 +750,15 @@ impl ImportView {
                 &content,
                 70,
                 5,
+                // Not mouse-aware yet — no close button.
+                false,
             );
-            input.render(frame, popup_inner, theme);
+            input.render(frame, layout.inner, theme);
         }
 
         // Per-group collection picker popup
         if let Some(picker) = &self.collection_picker {
-            picker.render(frame, area, theme);
+            picker.render(frame, area, theme, false);
         }
 
         // Show "Fetching..." if MBID lookup is in progress
@@ -769,7 +771,7 @@ impl ImportView {
                     Style::default().fg(theme.accent_alt),
                 )),
             ];
-            popup::render_popup(frame, area, theme, "Loading", &content, 50, 5);
+            popup::render_popup(frame, area, theme, "Loading", &content, 50, 5, false);
         }
     }
 

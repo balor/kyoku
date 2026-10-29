@@ -91,7 +91,9 @@ impl ConfirmDelete {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// Render the popup; returns the `[x]` close-button rect so callers can
+    /// route mouse clicks as Esc.
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> Rect {
         let popup_width = (area.width as u32 * 70 / 100).max(1) as usize;
         let text_width = popup_width.saturating_sub(4).max(20);
         let mut content = vec![Line::from("")];
@@ -171,7 +173,7 @@ impl ConfirmDelete {
 
         // Calculate height: count of lines + 2 for borders
         let height = (content.len() as u16 + 2).min(area.height.saturating_sub(2));
-        popup::render_popup(frame, area, theme, &self.title, &content, 70, height);
+        popup::render_popup(frame, area, theme, &self.title, &content, 70, height, true).close
     }
 }
 

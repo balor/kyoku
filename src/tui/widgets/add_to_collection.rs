@@ -136,10 +136,13 @@ impl AddToCollectionPopup {
             .collect()
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// Render the popup; returns the `[x]` close-button rect so callers can
+    /// route mouse clicks as Esc.
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> Rect {
         let title = format!("Add '{}' to collection", self.display_name);
         let content = vec![Line::from("")];
-        let inner = popup::render_popup(frame, area, theme, &title, &content, 60, 15);
+        let layout = popup::render_popup(frame, area, theme, &title, &content, 60, 15, true);
+        let inner = layout.inner;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -200,6 +203,7 @@ impl AddToCollectionPopup {
         }
         let p = Paragraph::new(lines);
         frame.render_widget(p, chunks[2]);
+        layout.close
     }
 }
 

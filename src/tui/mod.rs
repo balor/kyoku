@@ -1,6 +1,7 @@
 pub mod app;
 pub mod fuzzy;
 pub mod keybindings;
+pub mod mouse;
 pub mod selection;
 pub mod themes;
 pub mod views;
@@ -9,7 +10,7 @@ pub mod widgets;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event;
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -45,9 +46,14 @@ pub fn run(conn: Connection, settings: Settings) -> anyhow::Result<()> {
     }
 
     // Setup terminal
+    let mouse = settings.ui.mouse;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    if mouse {
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    } else {
+        execute!(stdout, EnterAlternateScreen)?;
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -55,7 +61,7 @@ pub fn run(conn: Connection, settings: Settings) -> anyhow::Result<()> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         original_hook(info);
     }));
 
@@ -67,7 +73,7 @@ pub fn run(conn: Connection, settings: Settings) -> anyhow::Result<()> {
 
     // Restore terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
 
     result
 }
