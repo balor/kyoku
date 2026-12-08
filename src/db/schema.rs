@@ -14,13 +14,12 @@ const SCHEMA_VERSION: i32 = 8;
 /// relative form. An empty `music_dir` skips that conversion — useful in
 /// tests and in fresh setups where there's nothing to rewrite yet.
 pub fn initialize(conn: &Connection, music_dir: &Path) -> Result<()> {
+    // Two connections write concurrently (TUI thread + import worker).
+    // rusqlite's default busy timeout is 0 ms, so set this BEFORE switching
+    // journal_mode=WAL (which acquires a write lock on the DB header).
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-    // Two connections write concurrently (TUI thread + import worker).
-    // rusqlite's default busy timeout is 0 ms, so without this the first
-    // write-lock collision fails instantly with SQLITE_BUSY instead of
-    // waiting out the other writer's short hold.
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
     let version = get_schema_version(conn)?;
     if version > SCHEMA_VERSION {
@@ -338,9 +337,10 @@ mod tests {
             .unwrap();
         assert_eq!(collection_count, 1);
         assert_eq!(membership_count, 2);
-        assert!(conn
-            .execute("INSERT INTO collections (name) VALUES ('MIX')", [])
-            .is_err());
+        assert!(
+            conn.execute("INSERT INTO collections (name) VALUES ('MIX')", [])
+                .is_err()
+        );
     }
 
     /// Existing DBs created before v7 hold absolute paths under music_dir.

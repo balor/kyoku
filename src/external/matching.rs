@@ -348,11 +348,12 @@ pub fn is_various_artists_label(s: &str) -> bool {
     if s.contains("オムニバス") || s.contains("ヴァリアス") {
         return true;
     }
-    // Lowercase and drop anything that isn't a Latin letter — this folds
-    // "@Artisti Vari", "V.A.", "V/A" etc. into comparable forms.
+    // Lowercase and keep all Unicode letters (dropping only punctuation/digits/
+    // spaces) so "@Artisti Vari", "V.A.", "V/A" fold cleanly without turning
+    // accented artist names like "Éva" into "va".
     let compact: String = s
         .chars()
-        .filter(|c| c.is_ascii_alphabetic())
+        .filter(|c| c.is_alphabetic())
         .flat_map(|c| c.to_lowercase())
         .collect();
     matches!(
@@ -856,7 +857,14 @@ mod tests {
         ] {
             assert!(is_various_artists_label(s), "{s:?} should be VA");
         }
-        for s in ["Genesis", "Variety Show", "Vangelis", ""] {
+        for s in [
+            "Genesis",
+            "Variety Show",
+            "Vangelis",
+            "Éva",
+            "Ólafur Arnalds",
+            "",
+        ] {
             assert!(!is_various_artists_label(s), "{s:?} is not VA");
         }
     }
@@ -966,7 +974,11 @@ mod tests {
         }
     }
 
-    fn queen_pressing(year: Option<i32>, country: Option<&str>, group_min: Option<i32>) -> MbRelease {
+    fn queen_pressing(
+        year: Option<i32>,
+        country: Option<&str>,
+        group_min: Option<i32>,
+    ) -> MbRelease {
         MbRelease {
             track_count: 10,
             ..make_pressing("Queen", "A Day at the Races", year, country, group_min)
@@ -994,13 +1006,51 @@ mod tests {
         let reissue_2011 = queen_pressing(Some(2011), Some("XE"), Some(1976));
         let reissue_1993 = queen_pressing(Some(1993), Some("IT"), Some(1976));
 
-        let s_orig = score_release("Queen", "A Day at the Races", Some(1976), 10, &[], 0, &original);
-        let s_r2011 = score_release("Queen", "A Day at the Races", Some(1976), 10, &[], 0, &reissue_2011);
-        let s_r1993 = score_release("Queen", "A Day at the Races", Some(1976), 10, &[], 0, &reissue_1993);
+        let s_orig = score_release(
+            "Queen",
+            "A Day at the Races",
+            Some(1976),
+            10,
+            &[],
+            0,
+            &original,
+        );
+        let s_r2011 = score_release(
+            "Queen",
+            "A Day at the Races",
+            Some(1976),
+            10,
+            &[],
+            0,
+            &reissue_2011,
+        );
+        let s_r1993 = score_release(
+            "Queen",
+            "A Day at the Races",
+            Some(1976),
+            10,
+            &[],
+            0,
+            &reissue_1993,
+        );
 
-        assert!(s_orig.total > s_r2011.total + 0.15, "orig={} reissue={}", s_orig.total, s_r2011.total);
-        assert!(s_orig.total > s_r1993.total + 0.15, "orig={} reissue={}", s_orig.total, s_r1993.total);
-        assert!(s_orig.total >= 0.85, "original should auto-match: {}", s_orig.total);
+        assert!(
+            s_orig.total > s_r2011.total + 0.15,
+            "orig={} reissue={}",
+            s_orig.total,
+            s_r2011.total
+        );
+        assert!(
+            s_orig.total > s_r1993.total + 0.15,
+            "orig={} reissue={}",
+            s_orig.total,
+            s_r1993.total
+        );
+        assert!(
+            s_orig.total >= 0.85,
+            "original should auto-match: {}",
+            s_orig.total
+        );
     }
 
     #[test]
@@ -1013,7 +1063,12 @@ mod tests {
         let s_orig = score_release("The Beatles", "Abbey Road", None, 17, &[], 0, &original);
         let s_reissue = score_release("The Beatles", "Abbey Road", None, 17, &[], 0, &reissue);
 
-        assert!(s_orig.total > s_reissue.total, "orig={} reissue={}", s_orig.total, s_reissue.total);
+        assert!(
+            s_orig.total > s_reissue.total,
+            "orig={} reissue={}",
+            s_orig.total,
+            s_reissue.total
+        );
     }
 
     #[test]
@@ -1027,7 +1082,12 @@ mod tests {
         let s_xe = score_release("The Beatles", "Abbey Road", None, 17, &[], 0, &xe);
         let s_cn = score_release("The Beatles", "Abbey Road", None, 17, &[], 0, &cn);
 
-        assert!(s_xe.total > s_cn.total, "XE={} CN={}", s_xe.total, s_cn.total);
+        assert!(
+            s_xe.total > s_cn.total,
+            "XE={} CN={}",
+            s_xe.total,
+            s_cn.total
+        );
         assert!(
             s_xe.total - s_cn.total < 0.10,
             "country must be only a nudge: XE={} CN={}",

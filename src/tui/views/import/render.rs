@@ -187,27 +187,38 @@ impl ImportView {
 
         // Process manual MBID fetch result
         let mut fetch_done = false;
-        if let Some(rx) = &self.mbid_fetch_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            if let Some(group) = self.groups.get_mut(result.group_idx) {
-                if let Some(err) = result.error {
-                    group.mb_state = MbMatchState::Failed(err);
-                } else if !result.candidates.is_empty() {
-                    // Insert the fetched release at the top of candidates
-                    let mut new_candidates = result.candidates;
-                    new_candidates.append(&mut group.mb_candidates);
-                    group.mb_candidates = new_candidates;
-                    group.selected_candidate = Some(0);
-                    group.action = GroupAction::AcceptMb;
-                    group.user_decided = true;
-                    group.mb_state = MbMatchState::Done;
+        let mut fetch_dead = false;
+        if let Some(rx) = &self.mbid_fetch_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Some(group) = self.groups.get_mut(result.group_idx) {
+                        if let Some(err) = result.error {
+                            group.mb_state = MbMatchState::Failed(err);
+                        } else if !result.candidates.is_empty() {
+                            // Insert the fetched release at the top of candidates
+                            let mut new_candidates = result.candidates;
+                            new_candidates.append(&mut group.mb_candidates);
+                            group.mb_candidates = new_candidates;
+                            group.selected_candidate = Some(0);
+                            group.action = GroupAction::AcceptMb;
+                            group.user_decided = true;
+                            group.mb_state = MbMatchState::Done;
+                        }
+                    }
+                    fetch_done = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    fetch_dead = true;
                 }
             }
-            fetch_done = true;
         }
-        if fetch_done {
+        if fetch_done || fetch_dead {
             self.mbid_fetch_rx = None;
+            if fetch_dead && let Some(group) = self.groups.get_mut(self.current_group) {
+                group.mb_state =
+                    MbMatchState::Failed("MusicBrainz lookup worker stopped unexpectedly".into());
+            }
         }
 
         // Process import worker messages. Same dead-thread handling as the
@@ -555,7 +566,10 @@ impl ImportView {
         ]);
 
         let albums = group_album_tags(group);
-        let mut meta_spans = vec![Span::styled(" Album tag: ", Style::default().fg(theme.fg_muted))];
+        let mut meta_spans = vec![Span::styled(
+            " Album tag: ",
+            Style::default().fg(theme.fg_muted),
+        )];
         match albums.as_slice() {
             [] => meta_spans.push(Span::styled(
                 "(none)",
@@ -586,7 +600,10 @@ impl ImportView {
         // otherwise it's contradictory (e.g. "[Skip] → coll: X" misleads the
         // user into thinking the group is still being routed somewhere).
         if !group.target_collection.is_empty() && group.action != GroupAction::Skip {
-            meta_spans.push(Span::styled(" · collection: ", Style::default().fg(theme.fg_muted)));
+            meta_spans.push(Span::styled(
+                " · collection: ",
+                Style::default().fg(theme.fg_muted),
+            ));
             meta_spans.push(Span::styled(
                 group.target_collection.clone(),
                 Style::default()
@@ -653,13 +670,12 @@ impl ImportView {
                 } else {
                     ""
                 };
-                let tag_label = if tagged_release_mbid.as_deref()
-                    == Some(candidate.release.id.as_str())
-                {
-                    " tagged-MBID"
-                } else {
-                    ""
-                };
+                let tag_label =
+                    if tagged_release_mbid.as_deref() == Some(candidate.release.id.as_str()) {
+                        " tagged-MBID"
+                    } else {
+                        ""
+                    };
 
                 let style = if is_selected {
                     Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
@@ -746,12 +762,14 @@ impl ImportView {
                 frame,
                 area,
                 theme,
-                "Enter MusicBrainz Release ID",
                 &content,
-                70,
-                5,
-                // Not mouse-aware yet — no close button.
-                false,
+                popup::PopupSpec {
+                    title: "Enter MusicBrainz Release ID",
+                    width_pct: 70,
+                    height: 5,
+                    // Not mouse-aware yet — no close button.
+                    closable: false,
+                },
             );
             input.render(frame, layout.inner, theme);
         }
@@ -771,7 +789,18 @@ impl ImportView {
                     Style::default().fg(theme.accent_alt),
                 )),
             ];
-            popup::render_popup(frame, area, theme, "Loading", &content, 50, 5, false);
+            popup::render_popup(
+                frame,
+                area,
+                theme,
+                &content,
+                popup::PopupSpec {
+                    title: "Loading",
+                    width_pct: 50,
+                    height: 5,
+                    closable: false,
+                },
+            );
         }
     }
 
@@ -1300,7 +1329,12 @@ fn group_source_display(group: &super::ImportGroup) -> String {
     group
         .tracks
         .first()
-        .and_then(|(track, _)| track.source_dir.as_deref().or_else(|| track.file_path.parent()))
+        .and_then(|(track, _)| {
+            track
+                .source_dir
+                .as_deref()
+                .or_else(|| track.file_path.parent())
+        })
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| {
             group

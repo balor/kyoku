@@ -49,7 +49,12 @@ fn default_collection_name(group: &ImportGroup) -> String {
     group
         .tracks
         .first()
-        .and_then(|(track, _)| track.source_dir.as_deref().or_else(|| track.file_path.parent()))
+        .and_then(|(track, _)| {
+            track
+                .source_dir
+                .as_deref()
+                .or_else(|| track.file_path.parent())
+        })
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
@@ -102,9 +107,10 @@ fn promote_tagged_candidate(candidates: &mut Vec<MbCandidate>, tagged_mbid: Opti
     let Some(tagged_mbid) = tagged_mbid else {
         return;
     };
-    if let Some(pos) = candidates.iter().position(|c| {
-        c.release.id == tagged_mbid && !c.release.is_pseudo_release()
-    }) {
+    if let Some(pos) = candidates
+        .iter()
+        .position(|c| c.release.id == tagged_mbid && !c.release.is_pseudo_release())
+    {
         let tagged = candidates.remove(pos);
         candidates.insert(0, tagged);
     }
@@ -844,9 +850,7 @@ impl ImportView {
                         );
                         let mut candidates = vec![MbCandidate { release, score }];
 
-                        match client
-                            .fetch_release_group_alternates(&candidates[0].release, limit)
-                        {
+                        match client.fetch_release_group_alternates(&candidates[0].release, limit) {
                             Ok(alternates) => {
                                 for alt in alternates {
                                     if alt.id == tagged_id {
@@ -861,7 +865,10 @@ impl ImportView {
                                         total_ms,
                                         &alt,
                                     );
-                                    candidates.push(MbCandidate { release: alt, score });
+                                    candidates.push(MbCandidate {
+                                        release: alt,
+                                        score,
+                                    });
                                 }
                             }
                             Err(e) => tracing::debug!(
@@ -942,10 +949,8 @@ impl ImportView {
                 .iter()
                 .any(|c| c.release.year.is_none() && c.release.release_group_id.is_some())
             {
-                let mut refs: Vec<&mut crate::external::musicbrainz::MbRelease> = candidates
-                    .iter_mut()
-                    .map(|c| &mut c.release)
-                    .collect();
+                let mut refs: Vec<&mut crate::external::musicbrainz::MbRelease> =
+                    candidates.iter_mut().map(|c| &mut c.release).collect();
                 client.enrich_missing_years(&mut refs);
                 for candidate in candidates.iter_mut() {
                     candidate.score = matching::score_release(
@@ -1017,7 +1022,11 @@ impl ImportView {
                 }
             }
 
-            let error = if candidates.is_empty() { search_error } else { None };
+            let error = if candidates.is_empty() {
+                search_error
+            } else {
+                None
+            };
             let _ = tx.send(MbResult {
                 group_idx: idx,
                 candidates,
@@ -1206,8 +1215,12 @@ impl ImportView {
             .saturating_sub(planned_skip);
         self.import_progress = (0, total_tracks);
 
-        let rate_limit_ms = self.rate_limit_ms;
-        let name_script = self.name_script;
+        self.ensure_mb_infra();
+        let mb_client = Arc::clone(
+            self.mb_client
+                .as_ref()
+                .expect("ensure_mb_infra sets mb_client"),
+        );
         let write_tags = self.write_tags;
         let db_path = self.db_path.clone();
         let music_dir = self.music_dir.clone();
@@ -1215,17 +1228,16 @@ impl ImportView {
         self.import_rx = Some(rx);
 
         std::thread::spawn(move || {
-            run_import_worker(
+            run_import_worker(super::worker::ImportWorkerArgs {
                 groups_to_import,
-                plans_to_import,
+                plans: plans_to_import,
                 user_skipped,
-                rate_limit_ms,
-                name_script,
+                mb_client,
                 write_tags,
                 db_path,
                 music_dir,
                 tx,
-            );
+            });
         });
     }
 }

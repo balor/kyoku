@@ -77,20 +77,19 @@ impl HelpOverlay {
             frame,
             area,
             theme,
-            &title,
             &[],
-            70,
-            popup_height,
-            true,
+            popup::PopupSpec {
+                title: &title,
+                width_pct: 70,
+                height: popup_height,
+                closable: true,
+            },
         );
         let inner = layout.inner;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(1),
-                Constraint::Length(footer_height),
-            ])
+            .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
             .split(inner);
 
         let visible: Vec<Line<'_>> = bindings
@@ -108,13 +107,33 @@ impl HelpOverlay {
             Style::default().fg(theme.border),
         ));
         let hint = Line::from(vec![
-            Span::styled(" j/k", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " j/k",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" scroll · ", Style::default().fg(theme.fg_dim)),
-            Span::styled("Ctrl+D/U", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Ctrl+D/U",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" page · ", Style::default().fg(theme.fg_dim)),
-            Span::styled("g/G", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "g/G",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" top/bottom · ", Style::default().fg(theme.fg_dim)),
-            Span::styled("Esc/?", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Esc/?",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" close", Style::default().fg(theme.fg_dim)),
         ]);
         let footer_p = Paragraph::new(vec![separator, hint]).style(Style::default().fg(theme.fg));
@@ -140,9 +159,7 @@ fn help_content(theme: &Theme) -> Vec<Line<'static>> {
         Line::from(vec![
             Span::styled(
                 format!("  {:14}", key),
-                Style::default()
-                    .fg(accent)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(desc, Style::default().fg(dim)),
         ])
@@ -211,16 +228,28 @@ fn help_content(theme: &Theme) -> Vec<Line<'static>> {
         binding("p", "Play track (or marked tracks) in external player"),
         binding("P", "Play whole collection in external player"),
         binding("o", "Open file location in system file manager"),
-        binding("x", "Remove track from collection (with file-removal opt-in)"),
-        binding("d", "Delete track(s) from library (with file-removal opt-in)"),
+        binding(
+            "x",
+            "Remove track from collection (with file-removal opt-in)",
+        ),
+        binding(
+            "d",
+            "Delete track(s) from library (with file-removal opt-in)",
+        ),
         Line::from(""),
         section("Mouse"),
         binding("Wheel", "Scroll list (3 rows per notch)"),
         binding("Click", "Select row / focus search bar"),
-        binding("Double-click", "Open (album/collection → detail, track → editor)"),
+        binding(
+            "Double-click",
+            "Open (album/collection → detail, track → editor)",
+        ),
         binding("Header click", "Sort by column (again = toggle direction)"),
         binding("Status bar", "Hints are clickable, act as the labeled key"),
         binding("Popup [x]", "Close (same as Esc)"),
-        binding("ui.mouse", "Set false to disable capture (Shift+drag selects text)"),
+        binding(
+            "ui.mouse",
+            "Set false to disable capture (Shift+drag selects text)",
+        ),
     ]
 }

@@ -386,13 +386,11 @@ impl ImportView {
         }
     }
 
-    /// True when the wizard has an active popup (cancel confirmation,
-    /// MBID input, collection picker) that should capture key input and
-    /// suppress global shortcuts like `q`, `g`, `/`.
+    /// True when the wizard has an active popup or text input (cancel
+    /// confirmation, custom path input, MBID input, collection picker) that
+    /// should capture key input and suppress global shortcuts like `q`, `g`, `/`, `?`, `r`.
     pub fn has_popup(&self) -> bool {
-        self.confirm_cancel.is_some()
-            || self.mbid_input.is_some()
-            || self.collection_picker.is_some()
+        self.confirm_cancel.is_some() || self.is_capturing_input()
     }
 
     /// True when the wizard is actively capturing text input and global

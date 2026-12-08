@@ -27,11 +27,10 @@ class Kyoku < Formula
   on_linux do
     # Only x86_64 Linux tarballs are published for now. aarch64 Linux users
     # should `cargo install kyoku` (takes a couple of minutes, no system deps).
-    if Hardware::CPU.arm?
-      odie "kyoku has no prebuilt aarch64 Linux binary; use: cargo install kyoku"
+    on_intel do
+      url "https://github.com/balor/kyoku/releases/download/v0.3.0/kyoku-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "aa485894937879d9b49567a2b868474a495a6c6f9e040f2c603d227503a651c7"
     end
-    url "https://github.com/balor/kyoku/releases/download/v0.3.0/kyoku-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "aa485894937879d9b49567a2b868474a495a6c6f9e040f2c603d227503a651c7"
   end
 
   def install

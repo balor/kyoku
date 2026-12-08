@@ -1,17 +1,10 @@
 #![warn(clippy::all)]
 
-mod cli;
-mod config;
-mod core;
-mod db;
-mod error;
-mod external;
-mod tui;
-
 use clap::Parser;
 
-use crate::cli::{Cli, Command};
-use crate::config::Settings;
+use kyoku::cli::{self, Cli, Command};
+use kyoku::config::{self, Settings};
+use kyoku::{core, db, tui};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -166,7 +159,7 @@ fn main() -> anyhow::Result<()> {
             println!("Status:      {}", track.tag_status.as_str());
             return Ok(());
         }
-        None if !config_exists => {
+        None if !config_exists && cli.config.is_none() => {
             println!("Welcome to kyoku!");
             println!();
             println!("Run `kyoku setup` to get started.");
@@ -176,8 +169,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Everything past this point needs a readable config file.
-    let needs_config = cli.command.is_some();
-    if needs_config && !config_exists {
+    if !config_exists {
         eprintln!("No config file found at {}", config_path.display());
         eprintln!();
         eprintln!("Run `kyoku setup` to create one.");
@@ -369,22 +361,23 @@ fn main() -> anyhow::Result<()> {
                     _ => {
                         eprintln!("Album title {:?} is ambiguous:", title);
                         for (_, title, artist) in matches {
-                            eprintln!(
-                                "  {} — {}",
-                                artist.as_deref().unwrap_or("(unknown)"),
-                                title
-                            );
+                            eprintln!("  {} — {}", artist.as_deref().unwrap_or("(unknown)"), title);
                         }
                         eprintln!("Open the TUI and pick one, or use a more specific title.");
                         std::process::exit(2);
                     }
                 }
             } else if let Some(name) = collection {
-                let Some((id, canonical_name)) = db::queries::find_collection_id_by_name(&conn, &name)? else {
+                let Some((id, canonical_name)) =
+                    db::queries::find_collection_id_by_name(&conn, &name)?
+                else {
                     eprintln!("No collection named {:?} in the library.", name);
                     std::process::exit(1);
                 };
-                (player::collection_items(&conn, music_dir, id)?, canonical_name)
+                (
+                    player::collection_items(&conn, music_dir, id)?,
+                    canonical_name,
+                )
             } else if let Some(p) = path {
                 if !p.exists() {
                     eprintln!("File not found: {}", p.display());
@@ -462,28 +455,26 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("(Re-run with --apply to be offered to create it.)");
                     std::process::exit(1);
                 }
-                print!(
-                    "Music directory {} does not exist. Create it? [y/N] ",
-                    settings.library.music_dir.display()
-                );
-                use std::io::Write;
-                std::io::stdout().flush()?;
-                let mut input = String::new();
-                std::io::stdin().read_line(&mut input)?;
-                if !input.trim().eq_ignore_ascii_case("y") {
-                    println!("Aborted.");
-                    std::process::exit(0);
+                if !yes {
+                    print!(
+                        "Music directory {} does not exist. Create it? [y/N] ",
+                        settings.library.music_dir.display()
+                    );
+                    use std::io::Write;
+                    std::io::stdout().flush()?;
+                    let mut input = String::new();
+                    std::io::stdin().read_line(&mut input)?;
+                    if !input.trim().eq_ignore_ascii_case("y") {
+                        println!("Aborted.");
+                        std::process::exit(0);
+                    }
                 }
                 std::fs::create_dir_all(&settings.library.music_dir)?;
             }
 
             let plan = core::organizer::plan_organize(&conn, &settings, filter)?;
 
-            if plan.moves.is_empty()
-                && plan.copies.is_empty()
-                && plan.cover_moves.is_empty()
-                && plan.missing_sources.is_empty()
-            {
+            if plan.is_empty() {
                 println!(
                     "Nothing to do — {} file(s) already in the correct location.",
                     plan.skipped
@@ -538,6 +529,16 @@ fn main() -> anyhow::Result<()> {
                         }
                         println!();
                     }
+                    if !preview.file_orphans.is_empty() {
+                        println!(
+                            "Orphaned files ({} — files will be deleted):",
+                            preview.file_orphans.len()
+                        );
+                        for fo in &preview.file_orphans {
+                            println!("  {} ({})", fo.path.display(), fo.reason);
+                        }
+                        println!();
+                    }
                 } else {
                     let preview = core::organize_preview::build_summary(&plan);
                     for g in &preview.dir_moves {
@@ -583,14 +584,26 @@ fn main() -> anyhow::Result<()> {
                         }
                         println!();
                     }
+                    if preview.stats.file_orphans > 0 {
+                        let detail = core::organize_preview::build_details(&plan);
+                        println!("Orphaned files to delete ({}):", detail.file_orphans.len());
+                        for fo in detail.file_orphans.iter().take(10) {
+                            println!("  {} ({})", fo.path.display(), fo.reason);
+                        }
+                        if detail.file_orphans.len() > 10 {
+                            println!("  … and {} more", detail.file_orphans.len() - 10);
+                        }
+                        println!();
+                    }
                 }
 
                 println!(
-                    "{} file(s) to move, {} to copy, {} already in place, {} orphaned",
+                    "{} file(s) to move, {} to copy, {} already in place, {} orphaned, {} orphan file(s) to delete",
                     plan.moves.len() + plan.cover_moves.len(),
                     plan.copies.len(),
                     plan.skipped,
                     plan.missing_sources.len(),
+                    plan.file_orphans.len(),
                 );
                 if let Some(reason) = &plan.prune_blocked_reason {
                     println!();

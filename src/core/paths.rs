@@ -54,6 +54,35 @@ pub fn path_is_strictly_inside(path: &Path, roots: &[PathBuf]) -> bool {
         .any(|root| path.starts_with(root) && path != root.as_path())
 }
 
+/// Strip Windows extended-length verbatim prefixes (`\\?\C:\...` → `C:\...`,
+/// `\\?\UNC\server\share` → `\\server\share`) that `std::fs::canonicalize`
+/// produces on Windows. On non-Windows platforms this is a no-op.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Canonicalize `path` and strip any Windows `\\?\` verbatim prefix so
+/// stored paths stay compatible with `path_is_strictly_inside`, playlists,
+/// and `explorer.exe`.
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
 fn strip_non_empty(path: &Path, prefix: &Path) -> Option<PathBuf> {
     let rel = path.strip_prefix(prefix).ok()?;
     if rel.as_os_str().is_empty() {

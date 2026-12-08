@@ -50,13 +50,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # Mirrors `just lint`. (No `cargo fmt --check` yet: the tree isn't
-      # rustfmt-clean on main — that gate comes with a dedicated
-      # repo-wide format commit, not this one.)
+      - name: fmt
+        run: cargo fmt --all -- --check
+
       - name: clippy
-        run: cargo clippy --all-targets -- -W clippy::all
+        run: cargo clippy --all-targets -- -D warnings

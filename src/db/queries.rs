@@ -145,6 +145,42 @@ pub fn get_or_create_album(
     Ok((conn.last_insert_rowid(), true))
 }
 
+/// Get or create an album matching by MusicBrainz release MBID first, falling
+/// back to `(title, album_artist)`. Prevents creating duplicate album rows
+/// when an already-imported MB release has been locally renamed or re-cased.
+#[allow(clippy::too_many_arguments)]
+pub fn get_or_create_album_by_mbid(
+    conn: &Connection,
+    mbid: &str,
+    title: &str,
+    album_artist: Option<&str>,
+    year: Option<i32>,
+    genre: Option<&str>,
+    track_total: u32,
+    disc_total: Option<u32>,
+) -> Result<(i64, bool)> {
+    if !mbid.is_empty()
+        && let Some(id) = conn
+            .query_row(
+                "SELECT id FROM albums WHERE mbid = ?1 LIMIT 1",
+                [mbid],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+    {
+        return Ok((id, false));
+    }
+
+    let (id, created) = get_or_create_album(conn, title, album_artist, year, genre, track_total)?;
+    if created && let Some(dt) = disc_total.filter(|&d| d > 1) {
+        conn.execute(
+            "UPDATE albums SET disc_total = ?1 WHERE id = ?2",
+            rusqlite::params![dt, id],
+        )?;
+    }
+    Ok((id, created))
+}
+
 /// Set the cover-art path for an album. Always overwrites any existing
 /// value. `path` is an absolute file path; it's normalised against
 /// `music_dir` before storage. Pass an empty string to clear.
@@ -255,6 +291,28 @@ pub fn add_track_to_collection(
     add_tracks_to_collection_ordered(conn, collection_id, &[track_id]).map(|n| n > 0)
 }
 
+/// Run `f` inside a SQLite `SAVEPOINT` so the operation is atomic whether
+/// called standalone or nested inside an outer transaction.
+fn with_savepoint<T>(
+    conn: &Connection,
+    name: &str,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    match f(conn) {
+        Ok(val) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+            ));
+            Err(err)
+        }
+    }
+}
+
 /// Add tracks to a collection in the provided order. Returns the number of
 /// newly inserted memberships. Existing memberships are skipped without
 /// changing their stored position.
@@ -263,32 +321,34 @@ pub fn add_tracks_to_collection_ordered(
     collection_id: i64,
     track_ids: &[i64],
 ) -> Result<u32> {
-    let mut next_position = next_collection_position(conn, collection_id)?;
-    let mut added = 0u32;
+    with_savepoint(conn, "kyoku_add_coll_tracks", |conn| {
+        let mut next_position = next_collection_position(conn, collection_id)?;
+        let mut added = 0u32;
 
-    for &track_id in track_ids {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM collection_tracks
-                WHERE collection_id = ?1 AND track_id = ?2
-             )",
-            rusqlite::params![collection_id, track_id],
-            |row| row.get::<_, i64>(0),
-        )? != 0;
-        if exists {
-            continue;
+        for &track_id in track_ids {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM collection_tracks
+                    WHERE collection_id = ?1 AND track_id = ?2
+                 )",
+                rusqlite::params![collection_id, track_id],
+                |row| row.get::<_, i64>(0),
+            )? != 0;
+            if exists {
+                continue;
+            }
+
+            conn.execute(
+                "INSERT INTO collection_tracks (collection_id, track_id, position)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![collection_id, track_id, next_position],
+            )?;
+            next_position += 1;
+            added += 1;
         }
 
-        conn.execute(
-            "INSERT INTO collection_tracks (collection_id, track_id, position)
-             VALUES (?1, ?2, ?3)",
-            rusqlite::params![collection_id, track_id, next_position],
-        )?;
-        next_position += 1;
-        added += 1;
-    }
-
-    Ok(added)
+        Ok(added)
+    })
 }
 
 fn next_collection_position(conn: &Connection, collection_id: i64) -> Result<u32> {
@@ -386,8 +446,11 @@ impl AlbumSort {
             Self::Album => "a.title COLLATE NOCASE",
             Self::Year => "a.year",
             Self::TrackCount => "track_count",
-            // The comma-joined distinct formats ("flac,mp3"), alphabetical.
-            Self::Format => "formats",
+            // Match the visible format column: "mix" when multiple distinct formats
+            // exist on an album, otherwise the single lowercase format.
+            Self::Format => {
+                "CASE WHEN COUNT(DISTINCT t.file_format) > 1 THEN 'mix' ELSE LOWER(MIN(t.file_format)) END"
+            }
         }
     }
 }
@@ -412,7 +475,7 @@ pub fn list_albums(
          FROM albums a
          LEFT JOIN tracks t ON t.album_id = a.id
          GROUP BY a.id
-         ORDER BY {} {} NULLS LAST
+         ORDER BY {} {} NULLS LAST, a.album_artist COLLATE NOCASE ASC NULLS LAST, a.title COLLATE NOCASE ASC, a.id ASC
          LIMIT ?1 OFFSET ?2",
         sort.order_clause(),
         dir,
@@ -502,6 +565,8 @@ pub fn search_albums(
     conn: &Connection,
     music_dir: &Path,
     query: &str,
+    sort: AlbumSort,
+    ascending: bool,
     limit: usize,
 ) -> Result<Vec<AlbumRow>> {
     let terms: Vec<String> = query
@@ -518,6 +583,7 @@ pub fn search_albums(
         .collect();
     let where_clause = clauses.join(" AND ");
     let limit_param = terms.len() + 1;
+    let dir = if ascending { "ASC" } else { "DESC" };
 
     let sql = format!(
         "SELECT a.id, a.title, a.album_artist, a.year,
@@ -529,8 +595,9 @@ pub fn search_albums(
          LEFT JOIN tracks t ON t.album_id = a.id
          WHERE {where_clause}
          GROUP BY a.id
-         ORDER BY a.title COLLATE NOCASE
-         LIMIT ?{limit_param}"
+         ORDER BY {} {dir} NULLS LAST, a.album_artist COLLATE NOCASE ASC NULLS LAST, a.title COLLATE NOCASE ASC, a.id ASC
+         LIMIT ?{limit_param}",
+        sort.order_clause(),
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -711,7 +778,7 @@ pub fn list_collections_sorted(
          LEFT JOIN collection_tracks ct ON ct.collection_id = c.id
          LEFT JOIN tracks t ON t.id = ct.track_id
          GROUP BY c.id
-         ORDER BY {} {}",
+         ORDER BY {} {}, c.name COLLATE NOCASE ASC, c.id ASC",
         sort.order_clause(),
         dir,
     );
@@ -737,20 +804,28 @@ pub fn list_collections(conn: &Connection) -> Result<Vec<CollectionRow>> {
     list_collections_sorted(conn, CollectionSort::Name, true)
 }
 
-/// Search collections by name.
-pub fn search_collections(conn: &Connection, query: &str) -> Result<Vec<CollectionRow>> {
-    let pattern = format!("%{}%", query);
-    let mut stmt = conn.prepare(
+/// Search collections by name, sorted as requested.
+pub fn search_collections(
+    conn: &Connection,
+    query: &str,
+    sort: CollectionSort,
+    ascending: bool,
+) -> Result<Vec<CollectionRow>> {
+    let pattern = format!("%{}%", escape_like(query));
+    let dir = if ascending { "ASC" } else { "DESC" };
+    let sql = format!(
         "SELECT c.id, c.name, c.description,
                 COUNT(ct.track_id) as track_count,
                 COALESCE(SUM(t.duration_ms), 0) as total_duration_ms
          FROM collections c
          LEFT JOIN collection_tracks ct ON ct.collection_id = c.id
          LEFT JOIN tracks t ON t.id = ct.track_id
-         WHERE c.name LIKE ?1
+         WHERE c.name LIKE ?1 ESCAPE '\\'
          GROUP BY c.id
-         ORDER BY c.name COLLATE NOCASE",
-    )?;
+         ORDER BY {} {dir}, c.name COLLATE NOCASE ASC, c.id ASC",
+        sort.order_clause(),
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([pattern], |row| {
         Ok(CollectionRow {
             id: row.get(0)?,
@@ -953,27 +1028,29 @@ pub fn update_track_fields(
     track_id: i64,
     fields: &[(&str, &str)],
 ) -> Result<()> {
-    for (field, value) in fields {
-        if !UPDATABLE_FIELDS.contains(field) {
-            continue;
+    with_savepoint(conn, "kyoku_update_track_fields", |conn| {
+        for (field, value) in fields {
+            if !UPDATABLE_FIELDS.contains(field) {
+                continue;
+            }
+            let sql = format!("UPDATE tracks SET {} = ?1 WHERE id = ?2", field);
+            // track_number/disc_number are INTEGER columns; bind a parsed
+            // integer (or NULL) instead of the raw string. SQLite's column
+            // affinity stores non-numeric strings like "3/12" or "" as TEXT,
+            // after which every read of the row fails with InvalidColumnType.
+            if matches!(*field, "track_number" | "disc_number") {
+                let parsed = parse_leading_u32(value);
+                conn.execute(&sql, rusqlite::params![parsed, track_id])?;
+            } else {
+                conn.execute(&sql, rusqlite::params![value, track_id])?;
+            }
         }
-        let sql = format!("UPDATE tracks SET {} = ?1 WHERE id = ?2", field);
-        // track_number/disc_number are INTEGER columns; bind a parsed
-        // integer (or NULL) instead of the raw string. SQLite's column
-        // affinity stores non-numeric strings like "3/12" or "" as TEXT,
-        // after which every read of the row fails with InvalidColumnType.
-        if matches!(*field, "track_number" | "disc_number") {
-            let parsed = parse_leading_u32(value);
-            conn.execute(&sql, rusqlite::params![parsed, track_id])?;
-        } else {
-            conn.execute(&sql, rusqlite::params![value, track_id])?;
-        }
-    }
-    conn.execute(
-        "UPDATE tracks SET modified_date = datetime('now') WHERE id = ?1",
-        [track_id],
-    )?;
-    Ok(())
+        conn.execute(
+            "UPDATE tracks SET modified_date = datetime('now') WHERE id = ?1",
+            [track_id],
+        )?;
+        Ok(())
+    })
 }
 
 /// Parse the leading integer of a tag-style numeric field. Handles plain
@@ -1181,25 +1258,43 @@ pub fn get_album_label(conn: &Connection, album_id: i64) -> Result<Option<(Strin
     Ok(row)
 }
 
-/// Update a track with MusicBrainz metadata.
+/// Update a track with MusicBrainz metadata, including track and disc numbers.
+#[allow(clippy::too_many_arguments)]
 pub fn update_track_mb(
     conn: &Connection,
     track_id: i64,
     mbid: &str,
     artist: &str,
     title: &str,
+    track_number: Option<u32>,
+    disc_number: u32,
     tag_status: &str,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE tracks SET mbid = ?1, artist = ?2, title = ?3, tag_status = ?4,
+        "UPDATE tracks
+            SET mbid = ?1,
+                artist = ?2,
+                title = ?3,
+                track_number = COALESCE(?4, track_number),
+                disc_number = ?5,
+                tag_status = ?6,
                 modified_date = datetime('now')
-         WHERE id = ?5",
-        rusqlite::params![mbid, artist, title, tag_status, track_id],
+          WHERE id = ?7",
+        rusqlite::params![
+            mbid,
+            artist,
+            title,
+            track_number,
+            disc_number.max(1),
+            tag_status,
+            track_id
+        ],
     )?;
     Ok(())
 }
 
-/// Update an album with MusicBrainz metadata.
+/// Update an album with MusicBrainz metadata, including track_total and disc_total.
+#[allow(clippy::too_many_arguments)]
 pub fn update_album_mb(
     conn: &Connection,
     album_id: i64,
@@ -1208,12 +1303,30 @@ pub fn update_album_mb(
     title: &str,
     year: Option<i32>,
     label: Option<&str>,
+    track_total: Option<u32>,
+    disc_total: Option<u32>,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE albums SET mbid = ?1, album_artist = ?2, title = ?3,
-                year = ?4, label = ?5, updated_at = datetime('now')
-         WHERE id = ?6",
-        rusqlite::params![mbid, artist, title, year, label, album_id],
+        "UPDATE albums
+            SET mbid = ?1,
+                album_artist = ?2,
+                title = ?3,
+                year = ?4,
+                label = ?5,
+                track_total = COALESCE(?6, track_total),
+                disc_total = COALESCE(?7, disc_total),
+                updated_at = datetime('now')
+          WHERE id = ?8",
+        rusqlite::params![
+            mbid,
+            artist,
+            title,
+            year,
+            label,
+            track_total,
+            disc_total,
+            album_id
+        ],
     )?;
     Ok(())
 }
@@ -1288,7 +1401,7 @@ pub fn get_all_tracks_for_organize(
         // DB-stored prefix is intentionally not representable as an empty path.
         OrganizeFilter::Path(_) => ("1=1".to_string(), vec![]),
         OrganizeFilter::Collection(name) => (
-            "EXISTS (SELECT 1 FROM collection_tracks ct2 JOIN collections c2 ON c2.id = ct2.collection_id WHERE ct2.track_id = t.id AND c2.name = ?1)".to_string(),
+            "EXISTS (SELECT 1 FROM collection_tracks ct2 JOIN collections c2 ON c2.id = ct2.collection_id WHERE ct2.track_id = t.id AND c2.name = ?1 COLLATE NOCASE)".to_string(),
             vec![Box::new(name.clone())],
         ),
     };
@@ -1296,7 +1409,11 @@ pub fn get_all_tracks_for_organize(
     let sql = format!(
         "SELECT t.id, t.title, t.artist, t.track_number, t.disc_number, t.file_path,
                 t.album_id,
-                a.title, a.album_artist, a.year, a.genre, a.label, a.disc_total
+                a.title, a.album_artist, a.year, a.genre, a.label,
+                CASE WHEN a.id IS NOT NULL THEN
+                    MAX(COALESCE(a.disc_total, 1),
+                        COALESCE((SELECT MAX(t2.disc_number) FROM tracks t2 WHERE t2.album_id = a.id), 1))
+                ELSE NULL END
          FROM tracks t
          LEFT JOIN albums a ON t.album_id = a.id
          WHERE {}
@@ -1531,6 +1648,7 @@ pub struct ExistingTrackRef {
     pub title: String,
     pub artist: Option<String>,
     pub album_title: Option<String>,
+    pub album_artist: Option<String>,
     pub track_number: Option<u32>,
     pub disc_number: u32,
     pub duration_ms: Option<u64>,
@@ -1546,7 +1664,7 @@ fn map_existing_track(
     row: &rusqlite::Row<'_>,
     music_dir: &Path,
 ) -> rusqlite::Result<ExistingTrackRef> {
-    let stored: Option<String> = row.get(10)?;
+    let stored: Option<String> = row.get(11)?;
     let file_path = stored
         .map(|s| paths::from_db_path(&s, music_dir).display().to_string())
         .unwrap_or_default();
@@ -1556,38 +1674,42 @@ fn map_existing_track(
         title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
         artist: row.get(3)?,
         album_title: row.get(4)?,
-        track_number: row.get(5)?,
-        disc_number: row.get::<_, Option<u32>>(6)?.unwrap_or(1),
-        duration_ms: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-        bitrate: row.get(8)?,
-        file_format: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        album_artist: row.get(5)?,
+        track_number: row.get(6)?,
+        disc_number: row.get::<_, Option<u32>>(7)?.unwrap_or(1),
+        duration_ms: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        bitrate: row.get(9)?,
+        file_format: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
         file_path,
-        file_size: row.get(11)?,
-        mbid: row.get(12)?,
-        tag_status: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        file_size: row.get(12)?,
+        mbid: row.get(13)?,
+        tag_status: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
     })
 }
 
 const EXISTING_TRACK_SELECT: &str = "SELECT \
-    t.id, t.album_id, t.title, t.artist, a.title AS album_title, \
+    t.id, t.album_id, t.title, t.artist, a.title AS album_title, a.album_artist AS album_artist, \
     t.track_number, t.disc_number, t.duration_ms, t.bitrate, \
     t.file_format, t.file_path, t.file_size, t.mbid, t.tag_status \
     FROM tracks t LEFT JOIN albums a ON a.id = t.album_id";
 
-/// Look up an existing track by its MusicBrainz recording id. Returns the
-/// first hit if duplicate MBIDs ever slipped in (shouldn't, but the DB has
-/// no unique constraint there so we don't fail hard). Used by the MBID
-/// pass in `dup_detect::detect`.
+/// Look up all existing tracks with a given MusicBrainz recording id.
+/// A recording legitimately appears on multiple releases (e.g. a single and
+/// a studio album), so callers must inspect all rows rather than stopping at
+/// the first one. Used by the MBID pass in `dup_detect::detect`.
 pub fn find_track_by_mbid(
     conn: &Connection,
     music_dir: &Path,
     mbid: &str,
-) -> Result<Option<ExistingTrackRef>> {
-    let sql = format!("{} WHERE t.mbid = ?1 LIMIT 1", EXISTING_TRACK_SELECT);
-    let row = conn
-        .query_row(&sql, [mbid], |row| map_existing_track(row, music_dir))
-        .optional()?;
-    Ok(row)
+) -> Result<Vec<ExistingTrackRef>> {
+    let sql = format!("{} WHERE t.mbid = ?1", EXISTING_TRACK_SELECT);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([mbid], |row| map_existing_track(row, music_dir))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 /// Look up an existing track by its position within an album (album + disc
@@ -1905,8 +2027,7 @@ mod tests {
         let by_count = list_collections_sorted(&conn, CollectionSort::TrackCount, false).unwrap();
         assert_eq!(by_count[0].name, "Beta");
 
-        let by_duration =
-            list_collections_sorted(&conn, CollectionSort::Duration, false).unwrap();
+        let by_duration = list_collections_sorted(&conn, CollectionSort::Duration, false).unwrap();
         assert_eq!(by_duration[0].name, "Beta");
         assert_eq!(by_duration[0].total_duration_ms, 2 * 180_000);
 
@@ -2130,5 +2251,101 @@ mod tests {
         let track = test_track();
         insert_track(&conn, no_root(), &track, None, None).unwrap();
         assert_eq!(count_tracks(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn update_track_mb_persists_track_and_disc_numbers() {
+        let conn = db::open_memory().unwrap();
+        let mut t = test_track();
+        t.track_number = Some(1);
+        t.disc_number = 1;
+        let id = insert_track(&conn, no_root(), &t, None, None).unwrap();
+
+        update_track_mb(
+            &conn,
+            id,
+            "rec-mbid-123",
+            "MB Artist",
+            "MB Title",
+            Some(7),
+            2,
+            "matched",
+        )
+        .unwrap();
+
+        let row = get_track(&conn, no_root(), id).unwrap().unwrap();
+        assert_eq!(row.title, "MB Title");
+        assert_eq!(row.artist.as_deref(), Some("MB Artist"));
+        assert_eq!(row.track_number, Some(7));
+        assert_eq!(row.disc_number, 2);
+        assert_eq!(row.tag_status, "matched");
+    }
+
+    #[test]
+    fn search_albums_and_collections_honor_sort_order() {
+        let conn = db::open_memory().unwrap();
+        let (a_old, _) =
+            get_or_create_album(&conn, "Echo Old", Some("Artist"), Some(1999), None, 1).unwrap();
+        let (a_new, _) =
+            get_or_create_album(&conn, "Echo New", Some("Artist"), Some(2024), None, 1).unwrap();
+        insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/old.mp3", "T1", Some(1)),
+            Some(a_old),
+            None,
+        )
+        .unwrap();
+        insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/new.mp3", "T2", Some(1)),
+            Some(a_new),
+            None,
+        )
+        .unwrap();
+
+        let asc = search_albums(&conn, no_root(), "Echo", AlbumSort::Year, true, 10).unwrap();
+        assert_eq!(
+            asc.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Echo Old", "Echo New"]
+        );
+        let desc = search_albums(&conn, no_root(), "Echo", AlbumSort::Year, false, 10).unwrap();
+        assert_eq!(
+            desc.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+            vec!["Echo New", "Echo Old"]
+        );
+
+        let (c_small, _) = get_or_create_collection(&conn, "Mix Small").unwrap();
+        let (c_big, _) = get_or_create_collection(&conn, "Mix Big").unwrap();
+        let t1 = insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/c1.mp3", "C1", Some(1)),
+            None,
+            None,
+        )
+        .unwrap();
+        let t2 = insert_track(
+            &conn,
+            no_root(),
+            &test_track_with("/test/c2.mp3", "C2", Some(2)),
+            None,
+            None,
+        )
+        .unwrap();
+        add_track_to_collection(&conn, c_small, t1).unwrap();
+        add_tracks_to_collection_ordered(&conn, c_big, &[t1, t2]).unwrap();
+
+        let c_desc = search_collections(&conn, "Mix", CollectionSort::TrackCount, false).unwrap();
+        assert_eq!(
+            c_desc.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Mix Big", "Mix Small"]
+        );
+        let c_asc = search_collections(&conn, "Mix", CollectionSort::TrackCount, true).unwrap();
+        assert_eq!(
+            c_asc.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Mix Small", "Mix Big"]
+        );
     }
 }

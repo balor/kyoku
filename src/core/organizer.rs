@@ -75,6 +75,18 @@ pub struct OrganizePlan {
     pub prune_blocked_reason: Option<String>,
 }
 
+impl OrganizePlan {
+    /// True when applying this plan would perform no filesystem or DB work.
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+            && self.copies.is_empty()
+            && self.copy_backfills.is_empty()
+            && self.cover_moves.is_empty()
+            && self.missing_sources.is_empty()
+            && self.file_orphans.is_empty()
+    }
+}
+
 /// One pending orphan file pulled from the `orphaned_files` table.
 /// Keeps the identifying tag snapshot so the preview can show something
 /// human-readable even though the track row is gone.
@@ -280,17 +292,17 @@ pub fn plan_organize(
     // (those slots will be freed), and disambiguate proposed targets
     // against this set before committing them to the plan.
     use std::collections::{BTreeMap, HashSet};
-    let mut used_paths: HashSet<PathBuf> = queries::list_all_track_paths(conn, music_dir)?
-        .into_iter()
-        .map(|(_, p)| PathBuf::from(p))
-        .collect();
+    let mut used_paths: HashSet<String> = HashSet::new();
+    for (_, p) in queries::list_all_track_paths(conn, music_dir)? {
+        set_insert(&mut used_paths, p);
+    }
 
     // Record each album's target directory (parent of any of its tracks'
     // destinations). Used after the main loop to emit cover-art moves so the
     // sibling cover file follows its album into its new directory.
     let mut album_dest_dir: BTreeMap<i64, PathBuf> = BTreeMap::new();
     for t in &tracks {
-        used_paths.remove(&PathBuf::from(&t.file_path));
+        set_remove(&mut used_paths, &t.file_path);
     }
 
     // Also claim every collection copy recorded in the DB — a move target
@@ -305,39 +317,44 @@ pub fn plan_organize(
         .collect();
     for (track_id, coll_id, p) in queries::list_all_collection_paths(conn, music_dir)? {
         if !planned_memberships.contains(&(track_id, coll_id)) {
-            used_paths.insert(PathBuf::from(p));
+            set_insert(&mut used_paths, p);
         }
     }
 
     // Pending orphan paths are the one kind of on-disk file a move may land
     // on: dup-replace imports plan that overwrite deliberately, and apply
     // resolves it via its `occupied` guard.
-    let orphan_paths: HashSet<PathBuf> = plan.file_orphans.iter().map(|e| e.path.clone()).collect();
+    let mut orphan_paths: HashSet<String> = HashSet::new();
+    for e in &plan.file_orphans {
+        set_insert(&mut orphan_paths, e.path.display().to_string());
+        if let Ok(canon) = std::fs::canonicalize(&e.path) {
+            set_insert(&mut orphan_paths, canon.display().to_string());
+        }
+    }
 
-    let same_file = |a: &Path, b: &Path| -> bool {
-        matches!(
-            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-            (Ok(x), Ok(y)) if x == y
-        )
-    };
-    let slot_free = |candidate: &Path, from: &Path, used: &HashSet<PathBuf>| -> bool {
-        if used.contains(candidate) {
+    let slot_free = |candidate: &Path, from: &Path, used: &HashSet<String>| -> bool {
+        let cand_str = candidate.display().to_string();
+        if set_has(used, &cand_str) {
             return false;
         }
         // A file already on disk blocks the slot — rename/copy would
         // silently clobber it. Exceptions: pending orphans (deliberate
         // overwrite, see above) and the track's own file under a different
         // spelling (case-only rename on a case-insensitive filesystem).
-        !candidate.exists() || orphan_paths.contains(candidate) || same_file(candidate, from)
+        let is_orphan = set_has(&orphan_paths, &cand_str)
+            || std::fs::canonicalize(candidate)
+                .map(|c| set_has(&orphan_paths, &c.display().to_string()))
+                .unwrap_or(false);
+        !candidate.exists() || is_orphan || same_file(candidate, from)
     };
 
     // Helper: return a variant of `target` whose slot is free — not claimed
     // by another planned destination (`used`) and not an unrelated file
     // already on disk. Appends " (2)", " (3)", … before the extension.
     // Inserts the final chosen path into `used` as a side effect.
-    let disambiguate = |from: &Path, target: PathBuf, used: &mut HashSet<PathBuf>| -> PathBuf {
+    let disambiguate = |from: &Path, target: PathBuf, used: &mut HashSet<String>| -> PathBuf {
         if slot_free(&target, from, used) {
-            used.insert(target.clone());
+            set_insert(used, target.display().to_string());
             return target;
         }
         let parent = target.parent().map(|p| p.to_path_buf());
@@ -362,12 +379,12 @@ pub fn plan_organize(
                 None => PathBuf::from(&new_name),
             };
             if slot_free(&candidate, from, used) {
-                used.insert(candidate.clone());
+                set_insert(used, candidate.display().to_string());
                 return candidate;
             }
         }
         // Fallback: just return the original and let the DB complain
-        used.insert(target.clone());
+        set_insert(used, target.display().to_string());
         target
     };
 
@@ -393,7 +410,7 @@ pub fn plan_organize(
     // and apply would rename right over its file.
     for (ctx, primary) in contexts.iter().flatten() {
         if &ctx.from == primary {
-            used_paths.insert(primary.clone());
+            set_insert(&mut used_paths, primary.display().to_string());
         }
     }
 
@@ -455,7 +472,7 @@ pub fn plan_organize(
                 let raw = ctx.collection_target(coll, settings, music_dir);
                 if raw.exists() {
                     maybe_backfill_collection_copy(&mut plan, t.id, coll, &raw);
-                    used_paths.insert(raw);
+                    set_insert(&mut used_paths, raw.display().to_string());
                     plan.skipped += 1;
                 } else {
                     let target = disambiguate(&copy_source, raw, &mut used_paths);
@@ -499,7 +516,7 @@ pub fn plan_organize(
                 let raw = ctx.collection_target(coll, settings, music_dir);
                 if raw.exists() {
                     maybe_backfill_collection_copy(&mut plan, t.id, coll, &raw);
-                    used_paths.insert(raw);
+                    set_insert(&mut used_paths, raw.display().to_string());
                     plan.skipped += 1;
                 } else {
                     let target = disambiguate(&copy_source, raw, &mut used_paths);
@@ -616,18 +633,35 @@ pub fn apply_organize(
             set_insert(&mut orphan_exempt, canon.display().to_string());
         }
     }
-    let same_file = |a: &Path, b: &Path| -> bool {
-        matches!(
-            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-            (Ok(x), Ok(y)) if x == y
-        )
-    };
     let path_in = |p: &Path, set: &HashSet<String>| -> bool {
         set_has(set, &p.display().to_string())
             || std::fs::canonicalize(p)
                 .map(|c| set_has(set, &c.display().to_string()))
                 .unwrap_or(false)
     };
+
+    // Prune orphaned DB rows (tracks whose source file no longer exists) FIRST
+    // — unless planning flagged the batch as a probably-unavailable volume.
+    // Running this before moves frees UNIQUE `tracks.file_path` slots held by
+    // stale missing rows so incoming moves targeting the same path succeed.
+    if let Some(reason) = &plan.prune_blocked_reason {
+        result.prune_blocked_reason = Some(reason.clone());
+    } else {
+        for (track_id, path, title) in &plan.missing_sources {
+            // Re-check at apply time: a remount or restore between plan and
+            // apply means the row is live again — keep it.
+            if path.exists() {
+                continue;
+            }
+            match queries::delete_track(conn, *track_id) {
+                Ok(()) => result.orphans_cleaned += 1,
+                Err(e) => result.errors.push((
+                    path.display().to_string(),
+                    format!("failed to prune DB row for missing '{}': {}", title, e),
+                )),
+            }
+        }
+    }
 
     for m in &plan.moves {
         // Backstop for stale plans: destinations were vetted against disk at
@@ -650,13 +684,18 @@ pub fn apply_organize(
         }
 
         let outcome = if matches!(operation, OrganizeOperation::Copy) {
-            std::fs::copy(&m.from, &m.to).map(|_| ())
+            safe_copy(&m.from, &m.to)
         } else {
-            move_file(&m.from, &m.to)
+            safe_move(&m.from, &m.to)
         };
 
         match outcome {
             Ok(()) => {
+                // Mark occupied immediately after the filesystem op succeeds,
+                // BEFORE DB updates: even if a subsequent DB update fails, the
+                // live file at `m.to` must never be unlinked by the orphan
+                // cleanup loop below.
+                mark_occupied(&m.to, &mut occupied);
                 let new_path = m.to.display().to_string();
 
                 // Update tracks.file_path. On failure, record a detailed error
@@ -688,7 +727,6 @@ pub fn apply_organize(
 
                 // Only count moves that are fully consistent (fs + every DB update).
                 result.moved += 1;
-                mark_occupied(&m.to, &mut occupied);
 
                 // Track the source directory for cleanup
                 if !matches!(operation, OrganizeOperation::Copy)
@@ -738,8 +776,9 @@ pub fn apply_organize(
             std::fs::create_dir_all(parent).ok();
         }
 
-        match std::fs::copy(&c.from, &c.to) {
-            Ok(_) => {
+        match safe_copy(&c.from, &c.to) {
+            Ok(()) => {
+                mark_occupied(&c.to, &mut occupied);
                 let new_path = c.to.display().to_string();
                 if let Err(e) = queries::update_collection_track_path(
                     conn,
@@ -755,7 +794,6 @@ pub fn apply_organize(
                     continue;
                 }
                 result.copied += 1;
-                mark_occupied(&c.to, &mut occupied);
             }
             Err(e) => {
                 result
@@ -768,16 +806,27 @@ pub fn apply_organize(
     // Cover-art moves: run after audio so album destination dirs already
     // exist. Each cover failure is recorded per-album; the rest continue.
     for cm in &plan.cover_moves {
+        if cm.to.exists() && !path_in(&cm.to, &orphan_exempt) && !same_file(&cm.from, &cm.to) {
+            result.errors.push((
+                cm.from.display().to_string(),
+                format!(
+                    "cover destination {} already exists — skipped to avoid overwriting it",
+                    cm.to.display()
+                ),
+            ));
+            continue;
+        }
         if let Some(parent) = cm.to.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let outcome = if matches!(operation, OrganizeOperation::Copy) {
-            std::fs::copy(&cm.from, &cm.to).map(|_| ())
+            safe_copy(&cm.from, &cm.to)
         } else {
-            move_file(&cm.from, &cm.to)
+            safe_move(&cm.from, &cm.to)
         };
         match outcome {
             Ok(()) => {
+                mark_occupied(&cm.to, &mut occupied);
                 let new_path = cm.to.display().to_string();
                 if let Err(e) =
                     queries::set_album_cover_path(conn, music_dir, cm.album_id, &new_path)
@@ -789,7 +838,6 @@ pub fn apply_organize(
                     continue;
                 }
                 result.covers_moved += 1;
-                mark_occupied(&cm.to, &mut occupied);
                 if !matches!(operation, OrganizeOperation::Copy)
                     && let Some(parent) = cm.from.parent()
                 {
@@ -800,27 +848,6 @@ pub fn apply_organize(
                 result
                     .errors
                     .push((cm.from.display().to_string(), e.to_string()));
-            }
-        }
-    }
-
-    // Prune orphaned DB rows (tracks whose source file no longer exists) —
-    // unless planning flagged the batch as a probably-unavailable volume.
-    if let Some(reason) = &plan.prune_blocked_reason {
-        result.prune_blocked_reason = Some(reason.clone());
-    } else {
-        for (track_id, path, title) in &plan.missing_sources {
-            // Re-check at apply time: a remount or restore between plan and
-            // apply means the row is live again — keep it.
-            if path.exists() {
-                continue;
-            }
-            match queries::delete_track(conn, *track_id) {
-                Ok(()) => result.orphans_cleaned += 1,
-                Err(e) => result.errors.push((
-                    path.display().to_string(),
-                    format!("failed to prune DB row for missing '{}': {}", title, e),
-                )),
             }
         }
     }
@@ -854,6 +881,12 @@ pub fn apply_organize(
                 entry.path.display()
             );
             true
+        } else if !path_is_in_roots(&entry.path, cleanup_roots) {
+            result.errors.push((
+                entry.path.display().to_string(),
+                "orphan path is outside managed roots — skipped unlink".to_string(),
+            ));
+            false
         } else {
             match std::fs::remove_file(&entry.path) {
                 Ok(()) => true,
@@ -899,6 +932,16 @@ pub fn apply_organize(
     Ok(result)
 }
 
+/// True when `a` and `b` resolve to the exact same existing filesystem object
+/// (e.g. case-only difference on NTFS/APFS, NFC/NFD normalization, or symlinked
+/// parent directories).
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
 /// Record a destination path as "now occupied by a live file". We insert
 /// both the literal path string and its canonical form so orphan
 /// comparisons below catch NFC/NFD and symlink variants — APFS normalizes
@@ -931,17 +974,81 @@ fn folded(_: &str) -> Option<String> {
 
 /// Occupied-set insert that also records the case-folded spelling on
 /// Windows (see [`folded`]).
-fn set_insert(set: &mut HashSet<String>, s: String) {
+pub(crate) fn set_insert(set: &mut HashSet<String>, s: String) {
     if let Some(f) = folded(&s) {
         set.insert(f);
     }
     set.insert(s);
 }
 
+/// Occupied-set removal mirroring [`set_insert`].
+fn set_remove(set: &mut HashSet<String>, s: &str) {
+    set.remove(s);
+    if let Some(f) = folded(s) {
+        set.remove(&f);
+    }
+}
+
 /// Occupied-set membership that also matches the case-folded spelling
 /// on Windows (see [`folded`]).
-fn set_has(set: &HashSet<String>, s: &str) -> bool {
+pub(crate) fn set_has(set: &HashSet<String>, s: &str) -> bool {
     set.contains(s) || folded(s).is_some_and(|f| set.contains(&f))
+}
+
+/// Copy `from` to `to`, treating same-file copies as a no-op so `std::fs::copy`
+/// can never truncate a file to 0 bytes (e.g. case-only rename on NTFS/APFS or
+/// symlinked parent directories).
+fn safe_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from == to || same_file(from, to) {
+        return Ok(());
+    }
+    std::fs::copy(from, to).map(|_| ())
+}
+
+/// Move `from` to `to`, handling case-only / normalization-only renames via a
+/// two-step temp rename so case-insensitive filesystems reliably update the
+/// on-disk spelling without clobbering or silently no-oping.
+fn safe_move(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if same_file(from, to) {
+        // Same physical file via symlinked parent with identical filename: no-op.
+        if from.file_name() == to.file_name() {
+            return Ok(());
+        }
+        // Case-only or NFC/NFD rename in the same directory: two-step via a
+        // unique sibling temporary name.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let parent = to
+            .parent()
+            .or_else(|| from.parent())
+            .unwrap_or(Path::new("."));
+        let pid = std::process::id();
+        let mut tmp = None;
+        for _ in 0..64 {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".kyoku-rename-{pid}-{n}.tmp"));
+            if !candidate.exists() {
+                tmp = Some(candidate);
+                break;
+            }
+        }
+        let tmp = tmp.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temporary filename for case-only rename",
+            )
+        })?;
+        std::fs::rename(from, &tmp)?;
+        if let Err(e) = std::fs::rename(&tmp, to) {
+            let _ = std::fs::rename(&tmp, from);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    move_file(from, to)
 }
 
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1009,8 +1116,65 @@ pub fn plan_delete_collection_with_roots(
     let mut promote_paths: Vec<(i64, String)> = Vec::new();
 
     for h in &homes {
-        // Classify the collection file path (if any)
-        if let Some(coll_path) = &h.collection_file_path {
+        let has_other_home = h.has_album || h.other_collection_count > 0;
+        if !has_other_home {
+            // No other home: deleting the collection removes the track from
+            // the library by default, so both its collection copy (if any) and
+            // its primary file are eligible for optional deletion.
+            orphaned_track_ids.push(h.track_id);
+            if let Some(coll_path) = &h.collection_file_path {
+                let p = PathBuf::from(coll_path);
+                if path_is_in_roots(&p, managed_roots) {
+                    files_to_delete.push(p);
+                } else {
+                    files_outside_music_dir.push(p);
+                }
+            }
+            if !h.track_file_path.is_empty() {
+                let matches_coll = h.collection_file_path.as_deref().is_some_and(|cp| {
+                    cp == h.track_file_path.as_str()
+                        || same_file(Path::new(cp), Path::new(&h.track_file_path))
+                });
+                if !matches_coll {
+                    let p = PathBuf::from(&h.track_file_path);
+                    if path_is_in_roots(&p, managed_roots) {
+                        files_to_delete.push(p);
+                    } else {
+                        files_outside_music_dir.push(p);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Track survives because it belongs to an album or another collection.
+        let Some(coll_path) = &h.collection_file_path else {
+            continue;
+        };
+        let coll_is_primary = !h.track_file_path.is_empty()
+            && (&h.track_file_path == coll_path
+                || same_file(Path::new(&h.track_file_path), Path::new(coll_path)));
+
+        let can_delete_coll_file = if coll_is_primary {
+            // Deleting `coll_path` would destroy the surviving track's primary
+            // file unless another existing collection copy can be promoted.
+            if let Some(new_path) =
+                find_other_collection_path(conn, music_dir, h.track_id, collection_id)?
+                    .filter(|np| np != coll_path && !same_file(Path::new(np), Path::new(coll_path)))
+            {
+                promote_paths.push((h.track_id, new_path));
+                true
+            } else {
+                // No alternate physical copy exists (e.g. the other collection
+                // has not been organized yet). Keep this file on disk so the
+                // surviving track does not lose its only audio file.
+                false
+            }
+        } else {
+            true
+        };
+
+        if can_delete_coll_file {
             let p = PathBuf::from(coll_path);
             if path_is_in_roots(&p, managed_roots) {
                 files_to_delete.push(p);
@@ -1018,43 +1182,6 @@ pub fn plan_delete_collection_with_roots(
                 files_outside_music_dir.push(p);
             }
         }
-
-        // Determine if this track has any other home. If not, deleting the
-        // collection removes the track from the library by default; optional
-        // file deletion should include its primary file too, even when no
-        // organized collection copy exists yet.
-        let has_other_home = h.has_album || h.other_collection_count > 0;
-        if !has_other_home {
-            orphaned_track_ids.push(h.track_id);
-            if !h.track_file_path.is_empty()
-                && h.collection_file_path.as_deref() != Some(h.track_file_path.as_str())
-            {
-                let p = PathBuf::from(&h.track_file_path);
-                if path_is_in_roots(&p, managed_roots) {
-                    files_to_delete.push(p);
-                } else {
-                    files_outside_music_dir.push(p);
-                }
-            }
-            continue;
-        }
-
-        // Track has another home — if its tracks.file_path matches the
-        // about-to-be-deleted collection file, we need to promote another path.
-        if let Some(coll_path) = &h.collection_file_path
-            && &h.track_file_path == coll_path
-            && !h.has_album
-        {
-            // No album to fall back on, but other collection(s) exist.
-            // Find one existing collection_file_path value to promote.
-            if let Some(new_path) =
-                find_other_collection_path(conn, music_dir, h.track_id, collection_id)?
-            {
-                promote_paths.push((h.track_id, new_path));
-            }
-        }
-        // If has_album, file_path should already point at the album file
-        // (set by organize when the album move happens).
     }
 
     Ok(DeleteCollectionPlan {

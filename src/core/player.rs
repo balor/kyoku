@@ -233,7 +233,9 @@ impl Probes for RealProbes {
 
     fn app_exists(&self, app: &str) -> bool {
         let bundle = format!("{}.app", app);
-        if Path::new("/Applications").join(&bundle).is_dir() {
+        if Path::new("/Applications").join(&bundle).is_dir()
+            || Path::new("/System/Applications").join(&bundle).is_dir()
+        {
             return true;
         }
         dirs::home_dir()
@@ -253,8 +255,10 @@ impl Probes for RealProbes {
 }
 
 /// Names to probe on PATH. Windows stores binaries with an extension
-/// from `%PATHEXT%` (`mpv.exe`, `rg.bat`, …), so a bare `"mpv"` probe
-/// would never match; Unix stores the bare name.
+/// from `%PATHEXT%` (`mpv.exe`, …), so a bare `"mpv"` probe would never
+/// match; Unix stores the bare name. Only directly spawnable extensions
+/// (`.exe`, `.com`) are probed because `Command::new` (`CreateProcessW`)
+/// cannot execute `.bat`/`.cmd`/`.vbs` shims directly.
 fn bin_candidates(bin: &str) -> Vec<String> {
     #[cfg(windows)]
     {
@@ -266,9 +270,10 @@ fn bin_candidates(bin: &str) -> Vec<String> {
     }
 }
 
-/// Expand `bin` with every extension from a PATHEXT-style value. Pure
-/// and target-independent so the Windows lookup shape is tested on any
-/// host (NTFS is case-insensitive, so lowercased extensions still hit).
+/// Expand `bin` with directly-executable extensions from a PATHEXT-style
+/// value (`.exe`, `.com`). Pure and target-independent so the Windows
+/// lookup shape is tested on any host (NTFS is case-insensitive, so
+/// lowercased extensions still hit).
 #[cfg(any(windows, test))]
 fn pathext_candidates(bin: &str, pathext: Option<&str>) -> Vec<String> {
     // Already carries an extension — probe it as-is.
@@ -276,11 +281,11 @@ fn pathext_candidates(bin: &str, pathext: Option<&str>) -> Vec<String> {
         return vec![bin.to_string()];
     }
     let mut out = vec![bin.to_string()];
-    let pathext = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let pathext = pathext.unwrap_or(".COM;.EXE");
     for ext in pathext.split(';') {
-        let ext = ext.trim();
-        if !ext.is_empty() {
-            out.push(format!("{bin}{}", ext.to_lowercase()));
+        let ext_lower = ext.trim().to_ascii_lowercase();
+        if matches!(ext_lower.as_str(), ".exe" | ".com") {
+            out.push(format!("{bin}{ext_lower}"));
         }
     }
     out
@@ -527,8 +532,13 @@ fn mac_app_entry(app: &str) -> ResolvedPlayer {
 /// Resolve which player to use. Never fails: the last step is the OS
 /// default handler (`xdg-open`/`open`), which always exists as an argv.
 pub fn resolve_player(settings: &Settings, probes: &dyn Probes) -> ResolvedPlayer {
-    // 1. Explicit argv template wins.
-    if let Some(cmd) = settings.player.command.as_ref().filter(|c| !c.is_empty()) {
+    // 1. Explicit argv template wins (ignoring empty or blank-program entries).
+    if let Some(cmd) = settings
+        .player
+        .command
+        .as_ref()
+        .filter(|c| !c.is_empty() && !c[0].trim().is_empty())
+    {
         return ResolvedPlayer {
             label: format!("custom ({})", cmd[0]),
             transport: transport_for(cmd),
@@ -658,7 +668,10 @@ fn filter_playable(items: Vec<PlayItem>, csv: bool) -> (Vec<PlayItem>, usize) {
     let mut skipped = 0usize;
     for item in items {
         let s = item.path.display().to_string();
-        let bad = !item.path.exists() || s.contains('\n') || (csv && s.contains(','));
+        let bad = !item.path.is_file()
+            || s.contains('\n')
+            || s.contains('\r')
+            || (csv && s.contains(','));
         if bad {
             skipped += 1;
         } else {
@@ -666,6 +679,15 @@ fn filter_playable(items: Vec<PlayItem>, csv: bool) -> (Vec<PlayItem>, usize) {
         }
     }
     (playable, skipped)
+}
+
+/// True when the argv template embeds `{playlist}` inside a flag argument
+/// (e.g. `mpv --playlist={playlist}`). Those flags expect an actual playlist
+/// file even for a single track — passing a raw `.flac`/`.mp3` makes `mpv`
+/// fail with `Error reading playlist`.
+fn requires_playlist_file(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|a| a.contains("{playlist}") && a != "{playlist}")
 }
 
 /// Assemble everything for a play action short of spawning. Public for
@@ -691,7 +713,7 @@ pub fn prepare_with_probes(
 
     let cache_dir = crate::config::paths::cache_dir();
     let (target, playlist_path) = match player.transport {
-        Transport::Playlist if playable.len() == 1 => {
+        Transport::Playlist if playable.len() == 1 && !requires_playlist_file(&player.argv) => {
             (PlayTarget::SingleFile(playable[0].path.clone()), None)
         }
         Transport::Playlist => {
@@ -969,10 +991,7 @@ mod tests {
     #[test]
     fn pathext_candidates_expands_bare_name() {
         let got = pathext_candidates("mpv", Some(".COM;.EXE;.BAT;.CMD;.VBS"));
-        assert_eq!(
-            got,
-            vec!["mpv", "mpv.com", "mpv.exe", "mpv.bat", "mpv.cmd", "mpv.vbs"]
-        );
+        assert_eq!(got, vec!["mpv", "mpv.com", "mpv.exe"]);
     }
 
     #[test]
@@ -1243,5 +1262,39 @@ mod tests {
                 && n.contains("2 skipped"),
             "{n}"
         );
+    }
+
+    #[test]
+    fn prepare_mpv_single_item_writes_playlist_for_playlist_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("single.flac");
+        std::fs::write(&audio, b"x").unwrap();
+        let probes = FakeProbes::linux(&["mpv"]);
+        let outcome =
+            prepare_with_probes(&settings_no_player(), vec![item(&audio, "Single")], &probes)
+                .unwrap();
+        assert_eq!(outcome.player_label, "mpv");
+        let playlist = outcome
+            .playlist_path
+            .expect("mpv --playlist=... requires a real playlist file even for 1 track");
+        assert!(playlist.is_file());
+        assert_eq!(
+            outcome.argv,
+            vec![
+                "mpv".to_string(),
+                format!("--playlist={}", playlist.display())
+            ]
+        );
+        let content = std::fs::read_to_string(&playlist).unwrap();
+        assert!(content.contains(&audio.display().to_string()));
+    }
+
+    #[test]
+    fn blank_program_command_falls_through_to_detection() {
+        let mut s = settings_no_player();
+        s.player.command = Some(vec!["   ".into(), "--flag".into()]);
+        let probes = FakeProbes::linux(&["vlc"]);
+        let r = resolve_player(&s, &probes);
+        assert_eq!(r.label, "VLC");
     }
 }

@@ -14,10 +14,12 @@ fn main() {
     // directives… except it still verifies tooling — so gate on target.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Emits `cargo:rustc-link-arg-bins=<resource.o>` itself.
-        // Result is `Ok` on MSVC targets and `NotImplemented` where no
-        // usable resource compiler was found — non-fatal by design (the
-        // exe just lacks the manifest then; behavior is unchanged).
-        let _ = embed_resource::compile("packaging/windows/kyoku.rc", embed_resource::NONE);
+        // `manifest_optional()` succeeds on `Ok` and when no resource compiler
+        // is available, while still failing the build if compiling the manifest
+        // actually errors (e.g. broken XML or syntax error in `kyoku.rc`).
+        embed_resource::compile("packaging/windows/kyoku.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("failed to compile Windows manifest resource");
     }
     // Re-run if the manifest or rc changes even when the target isn't
     // windows (so a later windows cross-build picks it up).

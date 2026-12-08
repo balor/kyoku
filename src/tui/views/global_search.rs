@@ -116,11 +116,11 @@ impl GlobalSearchView {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
     }
 
-    /// Select the result at terminal row `y`. Returns true when a result row
+    /// Select the result at terminal cell `(x, y)`. Returns true when a row
     /// was hit (false for out-of-range clicks).
-    pub fn select_at_y(&mut self, y: u16) -> bool {
+    pub fn select_at(&mut self, x: u16, y: u16) -> bool {
         let count = self.results.len();
-        match crate::tui::mouse::row_at_y(self.results_area, 0, self.scroll_offset, y) {
+        match crate::tui::mouse::row_at(self.results_area, 0, self.scroll_offset, x, y) {
             Some(row) if row < count => {
                 self.selected = row;
                 true
@@ -140,7 +140,9 @@ impl GlobalSearchView {
         }
 
         // Albums (up to 20)
-        if let Ok(albums) = queries::search_albums(conn, music_dir, query, 20) {
+        if let Ok(albums) =
+            queries::search_albums(conn, music_dir, query, queries::AlbumSort::Album, true, 20)
+        {
             for a in albums {
                 self.results.push(GlobalResult::Album(a));
             }

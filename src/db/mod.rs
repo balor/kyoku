@@ -15,7 +15,7 @@ use crate::error::Result;
 /// nothing exists to rebase.
 pub fn open_database(path: impl AsRef<Path>, music_dir: &Path) -> Result<Connection> {
     let path = path.as_ref();
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)?;

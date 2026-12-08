@@ -48,7 +48,58 @@ pub fn render_path(template: &str, vars: &TemplateVars) -> PathBuf {
     result = replace_num_var(&result, "position", vars.position);
     result = replace_num_var(&result, "disc", vars.disc);
 
-    PathBuf::from(result)
+    // Normalize rendered components: reject RootDir/Prefix/ParentDir/CurDir
+    // so a custom template can never escape `music_dir`, and enforce the
+    // 255-byte per-component cap on the combined filename (not just each var).
+    let mut safe = PathBuf::new();
+    for seg in result.split(['/', '\\']) {
+        let seg = seg.trim();
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
+        }
+        // Reject Windows drive prefixes like "C:" in custom templates.
+        let cleaned = if seg.len() >= 2
+            && seg.as_bytes()[0].is_ascii_alphabetic()
+            && seg.as_bytes()[1] == b':'
+        {
+            sanitize_path_component(seg)
+        } else {
+            truncate_component_bytes(dodge_reserved_name(strip_control_chars(seg)))
+        };
+        if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+            safe.push(cleaned);
+        }
+    }
+    safe
+}
+
+fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn truncate_component_bytes(mut s: String) -> String {
+    if s.len() <= 255 {
+        return s;
+    }
+    // Preserve file extension when truncating a combined filename.
+    let (base, ext_suffix) = match s.rfind('.') {
+        Some(dot) if dot > 0 && s.len() - dot <= 16 => (&s[..dot], &s[dot..]),
+        _ => (s.as_str(), ""),
+    };
+    let hash = simple_hash(&s);
+    let suffix = format!("_{:08x}{}", hash, ext_suffix);
+    let budget = 255usize.saturating_sub(suffix.len());
+    let mut byte_count = 0;
+    let mut char_end = 0;
+    for (i, c) in base.char_indices() {
+        if byte_count + c.len_utf8() > budget {
+            break;
+        }
+        byte_count += c.len_utf8();
+        char_end = i + c.len_utf8();
+    }
+    s = format!("{}{}", &base[..char_end], suffix);
+    s
 }
 
 fn fallback<'a>(val: &'a str, default: &'a str) -> &'a str {
@@ -106,16 +157,20 @@ fn format_number(value: u32, spec: &str) -> String {
 /// Sanitize a string for use as a filesystem path component.
 ///
 /// Rules from spec §7:
-/// 1. Replace / \ : * ? " < > | with _
-/// 2. Trim leading/trailing whitespace and dots
-/// 3. Collapse multiple consecutive underscores
-/// 4. Dodge Windows reserved device names (NUL, CON, AUX, COM1–9, LPT1–9)
-/// 5. Truncate to 255 bytes (with hash suffix if needed)
-/// 6. Handle Unicode correctly (no ASCII folding)
+/// 1. Strip ASCII/Unicode control characters
+/// 2. Replace / \ : * ? " < > | with _
+/// 3. Trim leading/trailing whitespace and dots
+/// 4. Collapse multiple consecutive underscores
+/// 5. Dodge Windows reserved device names (NUL, CON, AUX, COM1–9, LPT1–9)
+/// 6. Truncate to 255 bytes (with hash suffix if needed)
+/// 7. Handle Unicode correctly (no ASCII folding)
 pub fn sanitize_path_component(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
 
     for c in s.chars() {
+        if c.is_control() {
+            continue;
+        }
         match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => result.push('_'),
             _ => result.push(c),
@@ -140,25 +195,8 @@ pub fn sanitize_path_component(s: &str) -> String {
         }
     }
 
-    let mut collapsed = dodge_reserved_name(collapsed);
-
-    // Truncate to 255 bytes
-    if collapsed.len() > 255 {
-        // Find a safe truncation point (don't split UTF-8)
-        let mut byte_count = 0;
-        let mut char_end = 0;
-        for (i, c) in collapsed.char_indices() {
-            byte_count += c.len_utf8();
-            if byte_count > 245 {
-                char_end = i;
-                break;
-            }
-        }
-        if char_end > 0 {
-            let hash = simple_hash(&collapsed);
-            collapsed = format!("{}_{:08x}", &collapsed[..char_end], hash);
-        }
-    }
+    let collapsed = dodge_reserved_name(collapsed);
+    let collapsed = truncate_component_bytes(collapsed);
 
     if collapsed.is_empty() {
         return "Unknown".to_string();
@@ -168,17 +206,13 @@ pub fn sanitize_path_component(s: &str) -> String {
 }
 
 /// Windows reserves CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9 as whole
-/// stems (case-insensitive, before the first dot): `NUL.flac` is as
-/// un-creatable as `NUL`. Insert an underscore after the stem
-/// (`NUL_.flac`) so the name works everywhere.
+/// stems (case-insensitive, before the first dot, ignoring trailing spaces):
+/// `NUL.flac` and `NUL .flac` are as un-creatable as `NUL`. Insert an
+/// underscore after the stem (`NUL_.flac`) so the name works everywhere.
 ///
 /// Applied unconditionally (not cfg-gated): a library organized on Linux
 /// or macOS stays movable to NTFS later — renaming is exactly the class
 /// of surprise kyoku's relative-path DB is built to avoid.
-///
-/// Not covered: COM⁰/COM²/COM³-style superscript aliases (Windows 11
-/// quirk) — vanishingly rare in music metadata, and the resulting error
-/// is a surfaced, retryable per-file failure rather than data loss.
 fn dodge_reserved_name(name: String) -> String {
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -188,8 +222,9 @@ fn dodge_reserved_name(name: String) -> String {
         Some(i) => (&name[..i], &name[i..]),
         None => (name.as_str(), ""),
     };
-    if RESERVED.contains(&stem.to_ascii_uppercase().as_str()) {
-        format!("{stem}_{rest}")
+    let trimmed_stem = stem.trim_end();
+    if RESERVED.contains(&trimmed_stem.to_ascii_uppercase().as_str()) {
+        format!("{trimmed_stem}_{rest}")
     } else {
         name
     }

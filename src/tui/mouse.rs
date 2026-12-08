@@ -36,6 +36,17 @@ impl MouseAreas {
     }
 }
 
+/// Map a terminal cell `(x, y)` to an index into a scrolled list rendered
+/// in `area`, where the first `header_rows` rows are borders/column headers.
+/// Returns `None` for clicks outside `area` horizontally or vertically, or on
+/// header rows.
+pub fn row_at(area: Rect, header_rows: u16, scroll: usize, x: u16, y: u16) -> Option<usize> {
+    if x < area.x || x >= area.right() {
+        return None;
+    }
+    row_at_y(area, header_rows, scroll, y)
+}
+
 /// Map a terminal row to an index into a scrolled list rendered in `area`,
 /// where the first `header_rows` rows are borders/column headers. Returns
 /// `None` for clicks on the header itself or outside the area.
@@ -67,7 +78,11 @@ pub fn key_from_hint(hint: &str) -> Option<KeyEvent> {
         s if s.chars().count() == 1 => {
             let c = s.chars().next().unwrap();
             // Ctrl-modified letters arrive as lowercase from the terminal.
-            let c = if mods.is_empty() { c } else { c.to_ascii_lowercase() };
+            let c = if mods.is_empty() {
+                c
+            } else {
+                c.to_ascii_lowercase()
+            };
             KeyCode::Char(c)
         }
         _ => return None,
@@ -121,5 +136,17 @@ mod tests {
             Some(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
         );
         assert_eq!(key_from_hint("keybinds"), None);
+    }
+
+    #[test]
+    fn row_at_rejects_clicks_outside_horizontal_bounds() {
+        let area = Rect::new(10, 3, 30, 10);
+        // Inside x=[10, 40) and below 1-row header
+        assert_eq!(row_at(area, 1, 0, 10, 4), Some(0));
+        assert_eq!(row_at(area, 1, 5, 39, 6), Some(7));
+        // Left of area.x and at/right of area.right()
+        assert_eq!(row_at(area, 1, 0, 9, 4), None);
+        assert_eq!(row_at(area, 1, 0, 40, 4), None);
+        assert_eq!(row_at(area, 1, 0, 75, 4), None);
     }
 }

@@ -11,28 +11,29 @@
 # workflow finished (assets attached). Then commit + push the tap repo.
 set -euo pipefail
 
-VERSION="${1:?usage: update-formula.sh <version>  (e.g. 0.2.1)}"
+RAW_VERSION="${1:?usage: update-formula.sh <version>  (e.g. 0.2.1)}"
+VERSION="${RAW_VERSION#v}"
 FORMULA="$(cd "$(dirname "$0")" && pwd)/Formula/kyoku.rb"
 REPO="balor/kyoku"
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 
-TARGETS=(
-    "aarch64-apple-darwin"
-    "x86_64-apple-darwin"
-    "x86_64-unknown-linux-gnu"
-)
-
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-declare -A SHA
-for target in "${TARGETS[@]}"; do
-    asset="kyoku-${VERSION}-${target}.tar.gz"
-    echo "==> ${asset}"
+fetch_sha() {
+    local target="$1"
+    local asset="kyoku-${VERSION}-${target}.tar.gz"
+    echo "==> ${asset}" >&2
     curl -fSL --retry 3 -o "${TMP}/${asset}" "${BASE}/${asset}"
-    SHA[$target]="$(shasum -a 256 "${TMP}/${asset}" | cut -d' ' -f1)"
-    echo "    sha256: ${SHA[$target]}"
-done
+    local sha
+    sha="$(shasum -a 256 "${TMP}/${asset}" | cut -d' ' -f1)"
+    echo "    sha256: ${sha}" >&2
+    printf '%s' "$sha"
+}
+
+SHA_ARM="$(fetch_sha "aarch64-apple-darwin")"
+SHA_INTEL="$(fetch_sha "x86_64-apple-darwin")"
+SHA_LINUX="$(fetch_sha "x86_64-unknown-linux-gnu")"
 
 # Rewrite version + URLs (single pass), then the sha256 line that follows
 # each URL line keyed on the target triple.
@@ -42,9 +43,9 @@ sed -i.bak -E \
     "$FORMULA"
 
 awk \
-    -v arm="${SHA[aarch64-apple-darwin]}" \
-    -v intel="${SHA[x86_64-apple-darwin]}" \
-    -v linux="${SHA[x86_64-unknown-linux-gnu]}" '
+    -v arm="${SHA_ARM}" \
+    -v intel="${SHA_INTEL}" \
+    -v linux="${SHA_LINUX}" '
     /aarch64-apple-darwin\.tar\.gz/     { print; getline; sub(/sha256 ".*"/, "sha256 \"" arm   "\""); print; next }
     /x86_64-apple-darwin\.tar\.gz/      { print; getline; sub(/sha256 ".*"/, "sha256 \"" intel "\""); print; next }
     /x86_64-unknown-linux-gnu\.tar\.gz/ { print; getline; sub(/sha256 ".*"/, "sha256 \"" linux "\""); print; next }
@@ -53,4 +54,4 @@ awk \
 
 rm -f "$FORMULA.bak"
 echo "==> Updated $FORMULA to v${VERSION}"
-echo "    Verify with: brew install --build-from-source ./Formula/kyoku.rb  (or: brew style)"
+echo "    Verify with: brew install ./Formula/kyoku.rb  (or: brew style ./Formula/kyoku.rb)"

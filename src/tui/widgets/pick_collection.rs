@@ -51,8 +51,7 @@ impl PickCollectionPopup {
         current_value: &str,
         conn: &Connection,
     ) -> Self {
-        let mut input =
-            TextInput::new("Type a name or pick from the list").with_label(" Coll: ");
+        let mut input = TextInput::new("Type a name or pick from the list").with_label(" Coll: ");
         input.value = current_value.to_string();
         input.cursor = input.value.len();
         input.focused = true;
@@ -164,7 +163,18 @@ impl PickCollectionPopup {
     /// drawn at all (off in the import wizard until it gets mouse support).
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, closable: bool) -> Rect {
         let content = vec![Line::from("")];
-        let layout = popup::render_popup(frame, area, theme, &self.title, &content, 70, 18, closable);
+        let layout = popup::render_popup(
+            frame,
+            area,
+            theme,
+            &content,
+            popup::PopupSpec {
+                title: &self.title,
+                width_pct: 70,
+                height: 18,
+                closable,
+            },
+        );
         let inner = layout.inner;
 
         let chunks = Layout::default()
@@ -172,7 +182,7 @@ impl PickCollectionPopup {
             .constraints([
                 Constraint::Length(1), // input
                 Constraint::Length(1), // hint
-                Constraint::Min(3),   // suggestions
+                Constraint::Min(3),    // suggestions
             ])
             .split(inner);
 
@@ -215,10 +225,7 @@ impl PickCollectionPopup {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(s.clone(), style),
-                        Span::styled(
-                            " (will be created)",
-                            Style::default().fg(theme.fg_muted),
-                        ),
+                        Span::styled(" (will be created)", Style::default().fg(theme.fg_muted)),
                     ]));
                 }
                 Entry::NewDefault => {
@@ -231,10 +238,7 @@ impl PickCollectionPopup {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(self.default_name.clone(), style),
-                        Span::styled(
-                            " (from folder name)",
-                            Style::default().fg(theme.fg_muted),
-                        ),
+                        Span::styled(" (from folder name)", Style::default().fg(theme.fg_muted)),
                     ]));
                 }
                 Entry::Existing(idx) => {

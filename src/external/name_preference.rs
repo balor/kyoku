@@ -98,11 +98,13 @@ pub fn pick_preferred_name(
             .unwrap_or(false)
     };
 
+    let is_usable_latin = |s: &str| !s.trim().is_empty() && is_pure_latin(s);
+
     // Tier 1: en + primary + Latin
     if let Some(hit) = typed
         .iter()
         .copied()
-        .find(|a| is_en(a) && a.primary && is_pure_latin(&a.name))
+        .find(|a| is_en(a) && a.primary && is_usable_latin(&a.name))
     {
         return hit.name.clone();
     }
@@ -110,17 +112,17 @@ pub fn pick_preferred_name(
     if let Some(hit) = typed
         .iter()
         .copied()
-        .find(|a| is_en(a) && is_pure_latin(&a.name))
+        .find(|a| is_en(a) && is_usable_latin(&a.name))
     {
         return hit.name.clone();
     }
     // Tier 3: any Latin alias (no locale guarantee, but script matches)
-    if let Some(hit) = typed.iter().copied().find(|a| is_pure_latin(&a.name)) {
+    if let Some(hit) = typed.iter().copied().find(|a| is_usable_latin(&a.name)) {
         return hit.name.clone();
     }
     // Tier 4: sort-name — MB convention is Latinised for non-Latin artists.
     if let Some(sn) = sort_name
-        && is_pure_latin(sn)
+        && is_usable_latin(sn)
     {
         return sn.to_string();
     }
@@ -243,5 +245,24 @@ mod tests {
             AliasKind::Artist,
         );
         assert_eq!(got, "Yorushika");
+    }
+
+    #[test]
+    fn latin_skips_empty_or_whitespace_aliases_and_sort_names() {
+        let aliases = vec![
+            alias("", Some("en"), true, Some("Artist name")),
+            alias("   ", Some("en"), false, Some("Artist name")),
+        ];
+        let got = pick_preferred_name(
+            "ヨルシカ",
+            Some("   "),
+            &aliases,
+            NameScriptPreference::Latin,
+            AliasKind::Artist,
+        );
+        assert_eq!(
+            got, "ヨルシカ",
+            "blank Latin aliases and sort-names must not replace canonical name"
+        );
     }
 }

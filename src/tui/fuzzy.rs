@@ -62,6 +62,9 @@ mod tests {
     #[test]
     fn multi_haystack() {
         assert!(matches_any("foo bar", &["foo", "bar"]));
-        assert!(matches_any("portishead dummy", &["Portishead", "Dummy", "1994"]));
+        assert!(matches_any(
+            "portishead dummy",
+            &["Portishead", "Dummy", "1994"]
+        ));
     }
 }

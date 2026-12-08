@@ -56,7 +56,66 @@ impl App {
         }
         self.search.clear();
         self.search.focused = false;
+        self.last_click = None;
         self.view = view;
+    }
+
+    /// Apply an organize plan and return `(had_warning, summary_notice)`.
+    /// Shared across Library, Collections, AlbumDetail/LooseTracks, and
+    /// CollectionDetail so all four views report consistent stats, handle
+    /// errors/warnings uniformly, and refresh track & inbox counts.
+    fn apply_organize_plan(
+        &mut self,
+        plan: &crate::core::organizer::OrganizePlan,
+    ) -> (bool, String) {
+        let outcome = match crate::core::organizer::apply_organize(
+            &self.conn,
+            &self.settings.library.music_dir,
+            plan,
+            self.settings.import.organize_operation,
+            &crate::core::organizer::cleanup_roots(&self.settings),
+        ) {
+            Ok(result) => {
+                let mut parts = Vec::new();
+                // Covers are just files — count them with the regular moves.
+                let moved_total = result.moved + result.covers_moved;
+                if moved_total > 0 {
+                    parts.push(format!("{} moved", moved_total));
+                }
+                if result.copied > 0 {
+                    parts.push(format!("{} copied", result.copied));
+                }
+                if result.dirs_cleaned > 0 {
+                    parts.push(format!("{} dirs cleaned", result.dirs_cleaned));
+                }
+                if result.orphans_cleaned > 0 {
+                    parts.push(format!("{} orphans pruned", result.orphans_cleaned));
+                }
+                if result.file_orphans_removed > 0 {
+                    parts.push(format!(
+                        "{} orphan files deleted",
+                        result.file_orphans_removed
+                    ));
+                }
+                let had_warning =
+                    !result.errors.is_empty() || result.prune_blocked_reason.is_some();
+                if !result.errors.is_empty() {
+                    parts.push(format!("{} errors", result.errors.len()));
+                }
+                if result.prune_blocked_reason.is_some() {
+                    parts.push("missing-source prune blocked (volume unavailable?)".to_string());
+                }
+                let msg = if parts.is_empty() {
+                    "Organize completed: no changes".to_string()
+                } else {
+                    format!("Organized: {}", parts.join(", "))
+                };
+                (had_warning, msg)
+            }
+            Err(e) => (true, format!("Organize failed: {e}")),
+        };
+        self.refresh_counts();
+        outcome
     }
 
     pub(super) fn on_search_changed(&mut self) {
@@ -131,61 +190,14 @@ impl App {
                 AppAction::None
             }
             crate::tui::views::library::LibraryAction::OrganizeAll => {
-                if self.library.organize_plan.is_some() {
-                    // Plan is already showing — Enter was pressed, so apply it
-                    if let Some(plan) = self.library.organize_plan.take() {
-                        match crate::core::organizer::apply_organize(
-                            &self.conn,
-                            &self.settings.library.music_dir,
-                            &plan,
-                            self.settings.import.organize_operation,
-                            &crate::core::organizer::cleanup_roots(&self.settings),
-                        ) {
-                            Ok(result) => {
-                                let mut parts = Vec::new();
-                                // Covers are just files — count them with the regular moves.
-                                let moved_total = result.moved + result.covers_moved;
-                                if moved_total > 0 {
-                                    parts.push(format!("{} moved", moved_total));
-                                }
-                                if result.copied > 0 {
-                                    parts.push(format!("{} copied", result.copied));
-                                }
-                                if result.dirs_cleaned > 0 {
-                                    parts.push(format!("{} dirs cleaned", result.dirs_cleaned));
-                                }
-                                if result.orphans_cleaned > 0 {
-                                    parts
-                                        .push(format!("{} orphans pruned", result.orphans_cleaned));
-                                }
-                                if result.file_orphans_removed > 0 {
-                                    parts.push(format!(
-                                        "{} orphan files deleted",
-                                        result.file_orphans_removed
-                                    ));
-                                }
-                                if !result.errors.is_empty() {
-                                    parts.push(format!("{} errors", result.errors.len()));
-                                }
-                                if result.prune_blocked_reason.is_some() {
-                                    parts.push(
-                                        "missing-source prune blocked (volume unavailable?)"
-                                            .to_string(),
-                                    );
-                                }
-                                if !parts.is_empty() {
-                                    self.library.notice =
-                                        Some(format!("Organized: {}", parts.join(", ")));
-                                }
-                            }
-                            Err(e) => {
-                                self.library.notice = Some(format!("Organize failed: {}", e));
-                            }
-                        }
-                        self.library
-                            .load(&self.conn, &self.settings.library.music_dir, None)
-                            .ok();
-                        self.refresh_counts();
+                if let Some(plan) = self.library.organize_plan.take() {
+                    self.library.organize_details = false;
+                    self.library.organize_scroll = 0;
+                    if !plan.is_empty() {
+                        let (_, notice) = self.apply_organize_plan(&plan);
+                        let view = self.view.clone();
+                        self.reload_view_preserving_cursor(&view);
+                        self.library.notice = Some(notice);
                     }
                 } else {
                     // Compute the plan and show it
@@ -242,42 +254,14 @@ impl App {
                 AppAction::None
             }
             crate::tui::views::collections::CollectionsAction::OrganizeAll => {
-                if self.collections.organize_plan.is_some() {
-                    // Plan showing — Enter applies
-                    if let Some(plan) = self.collections.organize_plan.take() {
-                        let notice = match crate::core::organizer::apply_organize(
-                            &self.conn,
-                            &self.settings.library.music_dir,
-                            &plan,
-                            self.settings.import.organize_operation,
-                            &crate::core::organizer::cleanup_roots(&self.settings),
-                        ) {
-                            Ok(result) => {
-                                let mut parts = Vec::new();
-                                let moved_total = result.moved + result.covers_moved;
-                                if moved_total > 0 {
-                                    parts.push(format!("{} moved", moved_total));
-                                }
-                                if result.copied > 0 {
-                                    parts.push(format!("{} copied", result.copied));
-                                }
-                                if result.dirs_cleaned > 0 {
-                                    parts.push(format!("{} dirs cleaned", result.dirs_cleaned));
-                                }
-                                if !result.errors.is_empty() {
-                                    parts.push(format!("{} errors", result.errors.len()));
-                                }
-                                if parts.is_empty() {
-                                    "Organize completed: no changes".to_string()
-                                } else {
-                                    format!("Organized: {}", parts.join(", "))
-                                }
-                            }
-                            Err(e) => format!("Organize failed: {e}"),
-                        };
-                        self.collections.load(&self.conn, None).ok();
+                if let Some(plan) = self.collections.organize_plan.take() {
+                    self.collections.organize_details = false;
+                    self.collections.organize_scroll = 0;
+                    if !plan.is_empty() {
+                        let (_, notice) = self.apply_organize_plan(&plan);
+                        let view = self.view.clone();
+                        self.reload_view_preserving_cursor(&view);
                         self.collections.notice = Some(notice);
-                        self.refresh_counts();
                     }
                 } else {
                     // Compute and show
@@ -286,7 +270,11 @@ impl App {
                         &self.settings,
                         crate::core::organizer::OrganizeFilter::All,
                     ) {
-                        Ok(plan) => self.collections.organize_plan = Some(plan),
+                        Ok(plan) => {
+                            self.collections.organize_plan = Some(plan);
+                            self.collections.organize_details = false;
+                            self.collections.organize_scroll = 0;
+                        }
                         Err(e) => {
                             self.collections.notice = Some(format!("Organize plan failed: {e}"))
                         }
@@ -347,21 +335,36 @@ impl App {
                 AppAction::None
             }
             crate::tui::views::detail::DetailAction::Organize => {
-                // Compute organize plan for the current album (or loose tracks)
-                let filter = if let Some(album) = &self.album_detail.album {
-                    crate::core::organizer::OrganizeFilter::AlbumId(album.id)
-                } else {
-                    crate::core::organizer::OrganizeFilter::Loose
-                };
-                match crate::core::organizer::plan_organize(&self.conn, &self.settings, filter) {
-                    Ok(plan) => {
-                        self.album_detail.set_organize_plan(plan);
+                if let Some(plan) = self.album_detail.take_organize_plan() {
+                    if !plan.is_empty() {
+                        let (had_warning, notice) = self.apply_organize_plan(&plan);
+                        let view = self.view.clone();
+                        self.reload_view_preserving_cursor(&view);
+                        let kind = if had_warning {
+                            crate::tui::views::detail::NoticeKind::Warning
+                        } else {
+                            crate::tui::views::detail::NoticeKind::Success
+                        };
+                        self.album_detail.set_notice(kind, notice);
                     }
-                    Err(e) => {
-                        self.album_detail.set_notice(
-                            crate::tui::views::detail::NoticeKind::Warning,
-                            format!("Organize plan failed: {}", e),
-                        );
+                } else {
+                    // Compute organize plan for the current album (or loose tracks)
+                    let filter = if let Some(album) = &self.album_detail.album {
+                        crate::core::organizer::OrganizeFilter::AlbumId(album.id)
+                    } else {
+                        crate::core::organizer::OrganizeFilter::Loose
+                    };
+                    match crate::core::organizer::plan_organize(&self.conn, &self.settings, filter)
+                    {
+                        Ok(plan) => {
+                            self.album_detail.set_organize_plan(plan);
+                        }
+                        Err(e) => {
+                            self.album_detail.set_notice(
+                                crate::tui::views::detail::NoticeKind::Warning,
+                                format!("Organize plan failed: {}", e),
+                            );
+                        }
                     }
                 }
                 AppAction::None
@@ -427,76 +430,31 @@ impl App {
                 if let Some(coll) = &self.collection_detail.collection {
                     let coll_name = coll.name.clone();
 
-                    if self.collection_detail.organize_plan.is_some() {
-                        // Plan already showing — Enter was pressed, apply it
-                        if let Some(plan) = self.collection_detail.organize_plan.take() {
-                            if let Ok(result) = crate::core::organizer::apply_organize(
-                                &self.conn,
-                                &self.settings.library.music_dir,
-                                &plan,
-                                self.settings.import.organize_operation,
-                                &crate::core::organizer::cleanup_roots(&self.settings),
-                            ) {
-                                let mut parts = Vec::new();
-                                let moved_total = result.moved + result.covers_moved;
-                                if moved_total > 0 {
-                                    parts.push(format!("{} moved", moved_total));
-                                }
-                                if result.copied > 0 {
-                                    parts.push(format!("{} copied", result.copied));
-                                }
-                                if result.dirs_cleaned > 0 {
-                                    parts.push(format!("{} dirs cleaned", result.dirs_cleaned));
-                                }
-                                if result.file_orphans_removed > 0 {
-                                    parts.push(format!(
-                                        "{} orphan files deleted",
-                                        result.file_orphans_removed
-                                    ));
-                                }
-                                if !result.errors.is_empty() {
-                                    parts.push(format!("{} errors", result.errors.len()));
-                                }
-                                // Stash notice — we can't set it on the view
-                                // directly since we'll reload below
-                                let notice = if parts.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!("Organized: {}", parts.join(", ")))
-                                };
-
-                                // Reload to reflect new paths
-                                if let AppView::CollectionDetail { collection_id } = self.view {
-                                    self.collection_detail
-                                        .load(
-                                            &self.conn,
-                                            collection_id,
-                                            &self.settings.library.music_dir,
-                                        )
-                                        .ok();
-                                    if let Some(notice) = notice {
-                                        self.collection_detail.notice = Some(notice);
-                                    }
-                                }
-                            } else if let AppView::CollectionDetail { collection_id } = self.view {
-                                self.collection_detail
-                                    .load(
-                                        &self.conn,
-                                        collection_id,
-                                        &self.settings.library.music_dir,
-                                    )
-                                    .ok();
-                            }
-                            self.refresh_counts();
+                    if let Some(plan) = self.collection_detail.organize_plan.take() {
+                        self.collection_detail.organize_details = false;
+                        self.collection_detail.organize_scroll = 0;
+                        if !plan.is_empty() {
+                            let (_, notice) = self.apply_organize_plan(&plan);
+                            let view = self.view.clone();
+                            self.reload_view_preserving_cursor(&view);
+                            self.collection_detail.notice = Some(notice);
                         }
                     } else {
                         // Compute and show the plan
-                        if let Ok(plan) = crate::core::organizer::plan_organize(
+                        match crate::core::organizer::plan_organize(
                             &self.conn,
                             &self.settings,
                             crate::core::organizer::OrganizeFilter::Collection(coll_name),
                         ) {
-                            self.collection_detail.organize_plan = Some(plan);
+                            Ok(plan) => {
+                                self.collection_detail.organize_plan = Some(plan);
+                                self.collection_detail.organize_details = false;
+                                self.collection_detail.organize_scroll = 0;
+                            }
+                            Err(e) => {
+                                self.collection_detail.notice =
+                                    Some(format!("Organize plan failed: {e}"));
+                            }
                         }
                     }
                 }

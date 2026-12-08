@@ -141,7 +141,18 @@ impl AddToCollectionPopup {
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) -> Rect {
         let title = format!("Add '{}' to collection", self.display_name);
         let content = vec![Line::from("")];
-        let layout = popup::render_popup(frame, area, theme, &title, &content, 60, 15, true);
+        let layout = popup::render_popup(
+            frame,
+            area,
+            theme,
+            &content,
+            popup::PopupSpec {
+                title: &title,
+                width_pct: 60,
+                height: 15,
+                closable: true,
+            },
+        );
         let inner = layout.inner;
 
         let chunks = Layout::default()

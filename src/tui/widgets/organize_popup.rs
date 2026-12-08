@@ -17,9 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::core::organize_preview::{
-    self, DetailPreview, PlanStats, SummaryPreview,
-};
+use crate::core::organize_preview::{self, DetailPreview, PlanStats, SummaryPreview};
 use crate::core::organizer::OrganizePlan;
 use crate::tui::themes::Theme;
 use crate::tui::widgets::popup;
@@ -31,6 +29,14 @@ pub enum OrganizeView {
     Summary,
     /// Per-file listing with full paths and orphans.
     Details,
+}
+
+/// Display options for [`render`].
+pub struct OrganizePopupOptions<'a> {
+    pub view: OrganizeView,
+    pub title: &'a str,
+    pub hint: &'a str,
+    pub width_pct: u16,
 }
 
 /// Render the organize-plan preview in the requested mode.
@@ -49,13 +55,10 @@ pub fn render(
     theme: &Theme,
     plan: &OrganizePlan,
     scroll: &mut usize,
-    view: OrganizeView,
-    title: &str,
-    hint: &str,
-    width_pct: u16,
+    opts: OrganizePopupOptions<'_>,
 ) -> (usize, Rect) {
     let blocked = plan.prune_blocked_reason.as_deref();
-    let all_lines = match view {
+    let all_lines = match opts.view {
         OrganizeView::Summary => {
             build_summary_lines(&organize_preview::build_summary(plan), blocked, theme)
         }
@@ -76,7 +79,7 @@ pub fn render(
         Style::default().fg(theme.fg_muted),
     ));
     let hint_line = Line::from(Span::styled(
-        hint.to_string(),
+        opts.hint.to_string(),
         Style::default().fg(theme.fg_muted),
     ));
     let footer_height: u16 = 3; // separator + stats + hint
@@ -104,20 +107,22 @@ pub fn render(
             (true, false) => " ↑",
             _ => "",
         };
-        format!("{}{}", title, marker)
+        format!("{}{}", opts.title, marker)
     } else {
-        title.to_string()
+        opts.title.to_string()
     };
 
     let layout = popup::render_popup(
         frame,
         area,
         theme,
-        &rendered_title,
         &[],
-        width_pct,
-        popup_height,
-        true,
+        popup::PopupSpec {
+            title: &rendered_title,
+            width_pct: opts.width_pct,
+            height: popup_height,
+            closable: true,
+        },
     );
     let inner = layout.inner;
 
@@ -139,8 +144,8 @@ pub fn render(
         "─".repeat(chunks[1].width as usize),
         Style::default().fg(theme.border),
     ));
-    let footer_p = Paragraph::new(vec![separator, stats_line, hint_line])
-        .style(Style::default().fg(theme.fg));
+    let footer_p =
+        Paragraph::new(vec![separator, stats_line, hint_line]).style(Style::default().fg(theme.fg));
     frame.render_widget(footer_p, chunks[1]);
 
     (max_scroll, layout.close)
@@ -244,9 +249,7 @@ fn build_summary_lines<'a>(
                 " {} to move:",
                 pluralize(preview.stats.moves_total, "file", "files")
             ),
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         )));
         // Count is shown BEFORE the path ("5×  /path") to avoid the trailing
         // "(N)" reading as part of the directory name.
@@ -288,9 +291,7 @@ fn build_summary_lines<'a>(
                 " {} to copy into collections:",
                 pluralize(preview.stats.copies_total, "file", "files")
             ),
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         )));
         for g in &preview.collection_copies {
             lines.push(Line::from(Span::styled(
@@ -313,7 +314,9 @@ fn build_summary_lines<'a>(
                 "   ({} of these overwrite existing files from prior dup-replace)",
                 preview.stats.file_orphans_absorbed
             ),
-            Style::default().fg(theme.fg_muted).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(theme.fg_muted)
+                .add_modifier(Modifier::ITALIC),
         )));
     }
 
@@ -510,4 +513,3 @@ fn build_detail_lines<'a>(
 
     lines
 }
-

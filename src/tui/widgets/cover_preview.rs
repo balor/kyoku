@@ -49,7 +49,7 @@ enum ProtocolState {
     /// Background thread is decoding + building the protocol. The
     /// receiver yields exactly one message and is then dropped.
     Loading(mpsc::Receiver<std::result::Result<StatefulProtocol, String>>),
-    Ready(StatefulProtocol),
+    Ready(Box<StatefulProtocol>),
     /// Decode failed — logged at transition time. Render draws nothing
     /// for this state; callers that want a layout-level "drop the
     /// preview" can consult [`CoverRegistry::has_failed`] next frame.
@@ -68,6 +68,22 @@ impl Default for CoverRegistry {
 impl CoverRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a registry with cover previews disabled and no stdio probe.
+    /// Useful for headless TUI tests running without a real terminal.
+    #[allow(dead_code)]
+    pub fn headless() -> Self {
+        Self {
+            picker: None,
+            protocols: HashMap::new(),
+        }
+    }
+
+    /// Drop any cached decode/protocol state for `path` so the next render
+    /// re-decodes the updated file from disk (e.g. after overwriting a cover).
+    pub fn invalidate(&mut self, path: &Path) {
+        self.protocols.remove(path);
     }
 
     /// True when the terminal supports a native graphics protocol. When
@@ -111,24 +127,33 @@ impl CoverRegistry {
                 .insert(path.to_path_buf(), ProtocolState::Loading(rx));
         }
 
-        // Promote Loading → Ready / Failed if the worker has finished.
+        // Promote Loading → Ready / Failed if the worker has finished (or exited).
         if let Some(state) = self.protocols.get_mut(path)
             && let ProtocolState::Loading(rx) = state
-            && let Ok(result) = rx.try_recv()
         {
-            *state = match result {
-                Ok(p) => ProtocolState::Ready(p),
-                Err(e) => {
-                    tracing::warn!("cover decode failed for {}: {}", path.display(), e);
-                    ProtocolState::Failed
+            match rx.try_recv() {
+                Ok(Ok(p)) => {
+                    *state = ProtocolState::Ready(Box::new(p));
                 }
-            };
+                Ok(Err(e)) => {
+                    tracing::warn!("cover decode failed for {}: {}", path.display(), e);
+                    *state = ProtocolState::Failed;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    tracing::warn!(
+                        "cover decode worker stopped unexpectedly for {}",
+                        path.display()
+                    );
+                    *state = ProtocolState::Failed;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         match self.protocols.get_mut(path) {
             Some(ProtocolState::Ready(protocol)) => {
                 let widget = StatefulImage::default();
-                frame.render_stateful_widget(widget, area, protocol);
+                frame.render_stateful_widget(widget, area, protocol.as_mut());
             }
             Some(ProtocolState::Loading(_)) => {
                 render_skeleton(frame, area, theme);

@@ -158,13 +158,13 @@ impl AlbumDetailView {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
     }
 
-    /// Select the track at terminal row `y`. Returns true when a data row
-    /// was hit (false for header/out-of-range clicks).
-    pub fn select_at_y(&mut self, y: u16) -> bool {
+    /// Select the track at terminal cell `(x, y)`. Returns true when a data row
+    /// was hit (false for header/out-of-range/info-panel clicks).
+    pub fn select_at(&mut self, x: u16, y: u16) -> bool {
         // Rows render below the table's single header row.
         let header_rows = 1;
         let count = self.filtered_indices().len();
-        match crate::tui::mouse::row_at_y(self.track_area, header_rows, self.scroll_offset, y) {
+        match crate::tui::mouse::row_at(self.track_area, header_rows, self.scroll_offset, x, y) {
             Some(row) if row < count => {
                 self.selected = row;
                 true
@@ -177,6 +177,12 @@ impl AlbumDetailView {
         self.organize_plan = Some(plan);
         self.organize_scroll = 0;
         self.organize_details = false;
+    }
+
+    pub fn take_organize_plan(&mut self) -> Option<OrganizePlan> {
+        self.organize_scroll = 0;
+        self.organize_details = false;
+        self.organize_plan.take()
     }
 
     pub fn set_notice(&mut self, kind: NoticeKind, msg: String) {
@@ -257,61 +263,9 @@ impl AlbumDetailView {
         // Organize popup captures input
         if self.organize_plan.is_some() {
             if keys::is_confirm(&key) {
-                if let Some(plan) = self.organize_plan.take() {
-                    match organizer::apply_organize(
-                        conn,
-                        &settings.library.music_dir,
-                        &plan,
-                        settings.import.organize_operation,
-                        &organizer::cleanup_roots(settings),
-                    ) {
-                        Ok(result) => {
-                            let mut parts = Vec::new();
-                            let moved_total = result.moved + result.covers_moved;
-                            if moved_total > 0 {
-                                parts.push(format!("{} moved", moved_total));
-                            }
-                            if result.copied > 0 {
-                                parts.push(format!("{} copied", result.copied));
-                            }
-                            if result.dirs_cleaned > 0 {
-                                parts.push(format!("{} dirs cleaned", result.dirs_cleaned));
-                            }
-                            if result.file_orphans_removed > 0 {
-                                parts.push(format!(
-                                    "{} orphan files deleted",
-                                    result.file_orphans_removed
-                                ));
-                            }
-                            let had_errors = !result.errors.is_empty();
-                            if had_errors {
-                                parts.push(format!("{} errors", result.errors.len()));
-                            }
-                            if !parts.is_empty() {
-                                let kind = if had_errors {
-                                    NoticeKind::Warning
-                                } else {
-                                    NoticeKind::Success
-                                };
-                                self.notice =
-                                    Some((kind, format!("Organized: {}", parts.join(", "))));
-                            }
-                        }
-                        Err(e) => {
-                            self.notice =
-                                Some((NoticeKind::Warning, format!("Organize failed: {}", e)));
-                        }
-                    }
-                    // Reload to reflect new paths
-                    if let Some(album) = &self.album {
-                        let prev = self.selected;
-                        self.load(conn, &settings.library.music_dir, album.id).ok();
-                        if prev < self.tracks.len() {
-                            self.selected = prev;
-                        }
-                    }
-                }
-                return DetailAction::None;
+                // Apply is handled by the caller (app) so notices, loose-track
+                // reload, and library/inbox counts stay consistent across views.
+                return DetailAction::Organize;
             }
             if keys::is_back(&key) {
                 if self.organize_details {
@@ -643,14 +597,24 @@ impl AlbumDetailView {
 
     /// Called each tick — polls the cover-fetch receiver and, on a
     /// result, writes bytes to `<album_dir>/cover.<ext>`, updates
-    /// `albums.cover_art_path`, and reloads the album row so the header
-    /// picks up the new path on the next render.
-    pub fn tick(&mut self, conn: &Connection, music_dir: &Path) {
+    /// `albums.cover_art_path`, invalidates the cover preview cache, and
+    /// reloads the album row so the header picks up the new path on the next
+    /// render.
+    pub fn tick(&mut self, conn: &Connection, music_dir: &Path, covers: &mut CoverRegistry) {
         let Some(rx) = self.cover_fetch_rx.as_ref() else {
             return;
         };
-        let Ok(msg) = rx.try_recv() else {
-            return;
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cover_fetch_rx = None;
+                self.notice = Some((
+                    NoticeKind::Warning,
+                    "Cover fetch stopped unexpectedly.".to_string(),
+                ));
+                return;
+            }
         };
         self.cover_fetch_rx = None;
 
@@ -660,9 +624,19 @@ impl AlbumDetailView {
             return;
         }
 
+        let prev_cover = self
+            .album
+            .as_ref()
+            .and_then(|a| a.cover_art_path.as_deref())
+            .map(PathBuf::from);
+
         match msg.result {
             Ok(Some(img)) => match self.save_fetched_cover(conn, music_dir, msg.album_id, &img) {
                 Ok(path) => {
+                    if let Some(old) = prev_cover {
+                        covers.invalidate(&old);
+                    }
+                    covers.invalidate(&path);
                     self.notice = Some((
                         NoticeKind::Success,
                         format!("Cover saved to {}", path.display()),
@@ -712,6 +686,10 @@ impl AlbumDetailView {
         let dest = album_dir.join(format!("cover.{}", img.extension));
         let tmp = album_dir.join(format!("cover.{}{}", img.extension, TMP_MARKER));
         std::fs::write(&tmp, &img.bytes)?;
+        #[cfg(windows)]
+        if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+        }
         if let Err(e) = std::fs::rename(&tmp, &dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
@@ -1096,8 +1074,18 @@ impl AlbumDetailView {
         if let Some(input) = &self.rename_input {
             use crate::tui::widgets::popup;
             let content = vec![Line::from("")];
-            let layout =
-                popup::render_popup(frame, area, theme, "Rename Album", &content, 60, 5, true);
+            let layout = popup::render_popup(
+                frame,
+                area,
+                theme,
+                &content,
+                popup::PopupSpec {
+                    title: "Rename Album",
+                    width_pct: 60,
+                    height: 5,
+                    closable: true,
+                },
+            );
             input.render(frame, layout.inner, theme);
             self.modal_close = layout.close;
         }
@@ -1119,9 +1107,9 @@ impl AlbumDetailView {
 
         // Organize preview popup
         if let Some(plan) = &self.organize_plan {
-            use crate::tui::widgets::organize_popup::{self, OrganizeView};
-            let nothing = plan.moves.is_empty() && plan.copies.is_empty();
-            let (view, title, hint, width) = if self.organize_details {
+            use crate::tui::widgets::organize_popup::{self, OrganizePopupOptions, OrganizeView};
+            let nothing = plan.is_empty();
+            let (view, title, hint, width_pct) = if self.organize_details {
                 (
                     OrganizeView::Details,
                     "Organize Preview — Details",
@@ -1144,10 +1132,12 @@ impl AlbumDetailView {
                 theme,
                 plan,
                 &mut self.organize_scroll,
-                view,
-                title,
-                hint,
-                width,
+                OrganizePopupOptions {
+                    view,
+                    title,
+                    hint,
+                    width_pct,
+                },
             );
             self.organize_max_scroll = max_scroll;
             self.modal_close = close;

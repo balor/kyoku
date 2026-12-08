@@ -130,9 +130,15 @@ mod tests {
     fn global_config_flag_parses_around_subcommands() {
         // Global args are accepted both before and after the subcommand.
         let c = Cli::try_parse_from(["kyoku", "--config", "custom.toml", "paths"]).unwrap();
-        assert_eq!(c.config.as_deref(), Some(std::path::Path::new("custom.toml")));
+        assert_eq!(
+            c.config.as_deref(),
+            Some(std::path::Path::new("custom.toml"))
+        );
         let c = Cli::try_parse_from(["kyoku", "paths", "--config", "custom.toml"]).unwrap();
-        assert_eq!(c.config.as_deref(), Some(std::path::Path::new("custom.toml")));
+        assert_eq!(
+            c.config.as_deref(),
+            Some(std::path::Path::new("custom.toml"))
+        );
         // Unset → None → the platform default wins downstream.
         let c = Cli::try_parse_from(["kyoku", "paths"]).unwrap();
         assert!(c.config.is_none());

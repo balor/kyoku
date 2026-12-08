@@ -50,9 +50,10 @@ pub const DATABASE_FILENAME: &str = "library.db";
 pub fn expand_tilde(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     if let Ok(stripped) = path.strip_prefix("~")
-        && let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
-        }
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(stripped);
+    }
     path.to_path_buf()
 }
 
@@ -68,9 +69,19 @@ pub fn validate_library_dir(path: &Path) -> std::result::Result<(), String> {
     if !path.is_dir() {
         return Err(format!("not a directory: {}", path.display()));
     }
-    let probe = path.join(".kyoku-write-probe");
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = path.join(format!(".kyoku-write-probe-{pid}-{nanos}"));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
             let _ = std::fs::remove_file(&probe);
             Ok(())
         }

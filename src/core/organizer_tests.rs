@@ -1469,3 +1469,102 @@ fn occupied_set_is_case_sensitive_off_windows() {
     assert!(set_has(&set, "/music/Artist/Track.flac"));
     assert!(!set_has(&set, "/music/artist/track.flac"));
 }
+
+#[cfg(unix)]
+#[test]
+fn apply_copy_same_file_via_symlink_does_not_truncate_audio() {
+    let (tmp, _src, music, conn) = fresh_world();
+    let payload = b"non-empty-flac-audio-bytes";
+
+    // Create the real organized file under music_dir and a symlinked alias
+    // directory pointing at music_dir.
+    let target = music.join("Artist/Album (2024)/01 Song.mp3");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, payload).unwrap();
+
+    let alias_root = tmp.path().join("music_alias");
+    std::os::unix::fs::symlink(&music, &alias_root).unwrap();
+    let alias_file = alias_root.join("Artist/Album (2024)/01 Song.mp3");
+
+    // Track row points at the symlinked spelling while target is canonical.
+    let tid = add_album_track(
+        &conn,
+        alias_file.clone(),
+        "Artist",
+        "Album",
+        1,
+        "Song",
+        Some(2024),
+    );
+    // `add_album_track` overwrites the file with `touch`, so restore payload.
+    std::fs::write(&target, payload).unwrap();
+
+    let plan = OrganizePlan {
+        moves: vec![FileMove {
+            track_id: tid,
+            from: alias_file,
+            to: target.clone(),
+            also_collection: None,
+        }],
+        ..OrganizePlan::default()
+    };
+
+    let result = apply_organize(
+        &conn,
+        &music,
+        &plan,
+        crate::config::OrganizeOperation::Copy,
+        std::slice::from_ref(&music),
+    )
+    .unwrap();
+
+    assert!(
+        result.errors.is_empty(),
+        "unexpected errors: {:?}",
+        result.errors
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        payload,
+        "copying a file onto itself via symlink must never truncate it"
+    );
+}
+
+#[test]
+fn plan_delete_preserves_sole_file_when_other_collection_not_yet_organized() {
+    let (_tmp, _src, music, conn) = fresh_world();
+    let payload = b"sole-surviving-audio-file";
+
+    // Loose track lives in both collection A and collection B. Only A has
+    // been organized so `tracks.file_path == A.collection_file_path`; B has
+    // no collection copy on disk yet.
+    let abs_a = music.join("Collections/A/song.mp3");
+    let tid = add_loose_track(&conn, abs_a.clone(), "Artist", "Song");
+    std::fs::write(&abs_a, payload).unwrap();
+
+    let (coll_a, _) = queries::get_or_create_collection(&conn, "A").unwrap();
+    let (coll_b, _) = queries::get_or_create_collection(&conn, "B").unwrap();
+    queries::add_track_to_collection(&conn, coll_a, tid).unwrap();
+    queries::add_track_to_collection(&conn, coll_b, tid).unwrap();
+    queries::update_collection_track_path(&conn, &music, coll_a, tid, &abs_a.display().to_string())
+        .unwrap();
+
+    let plan = plan_delete_collection(&conn, coll_a, &music).unwrap();
+    assert!(plan.orphaned_track_ids.is_empty());
+    assert!(
+        plan.files_to_delete.is_empty(),
+        "must not schedule deletion of the surviving track's sole physical file: {:?}",
+        plan.files_to_delete
+    );
+
+    let result = apply_delete_collection(&conn, &music, &plan, true).unwrap();
+    assert!(result.errors.is_empty());
+    assert_eq!(result.files_deleted, 0);
+    assert_eq!(
+        std::fs::read(&abs_a).unwrap(),
+        payload,
+        "sole audio file must survive for collection B"
+    );
+    let surviving = queries::get_track(&conn, &music, tid).unwrap().unwrap();
+    assert_eq!(surviving.file_path, abs_a.display().to_string());
+}

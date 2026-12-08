@@ -288,10 +288,10 @@ pub fn run(current: Settings, config_path: &std::path::Path) -> anyhow::Result<(
     let config_content = render_config(&next)?;
 
     // Write config
-    if let Some(parent) = config_path.parent() {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&config_path, config_content)?;
+    std::fs::write(config_path, config_content)?;
 
     let db_path = config::paths::expand_tilde(&next.library.data_dir);
 
@@ -412,8 +412,9 @@ fn expand_path_vars(input: &str) -> Option<PathBuf> {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     // Leading `~` or `~/` → home dir.

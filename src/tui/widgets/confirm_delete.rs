@@ -173,7 +173,19 @@ impl ConfirmDelete {
 
         // Calculate height: count of lines + 2 for borders
         let height = (content.len() as u16 + 2).min(area.height.saturating_sub(2));
-        popup::render_popup(frame, area, theme, &self.title, &content, 70, height, true).close
+        popup::render_popup(
+            frame,
+            area,
+            theme,
+            &content,
+            popup::PopupSpec {
+                title: &self.title,
+                width_pct: 70,
+                height,
+                closable: true,
+            },
+        )
+        .close
     }
 }
 

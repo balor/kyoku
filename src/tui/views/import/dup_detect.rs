@@ -60,7 +60,7 @@ pub struct BatchTrackRef {
 #[derive(Debug, Clone)]
 pub enum DupOther {
     /// Already in the library — DB row, on-disk file.
-    Library(ExistingTrackRef),
+    Library(Box<ExistingTrackRef>),
     /// Another track in the same import batch.
     Batch(BatchTrackRef),
 }
@@ -156,11 +156,22 @@ pub fn plan_from_decisions(
                     });
                 }
                 DupOther::Batch(other) => {
+                    // 3-way conflict (Library + B1 + B2): if B1 was scheduled
+                    // to replace a library track and B2 supersedes B1, transfer
+                    // the replacement target to B2 so the library track is
+                    // still replaced rather than left behind as a duplicate.
+                    let inherited = plans[other.group][other.index].replace_existing.take();
                     plans[other.group][other.index].skip = true;
+                    if let Some(repl) = inherited
+                        && plans[c.new.group][c.new.index].replace_existing.is_none()
+                    {
+                        plans[c.new.group][c.new.index].replace_existing = Some(repl);
+                    }
                 }
             },
             ConflictDecision::KeepOther => {
                 plans[c.new.group][c.new.index].skip = true;
+                plans[c.new.group][c.new.index].replace_existing = None;
             }
         }
     }
@@ -170,8 +181,8 @@ pub fn plan_from_decisions(
 
 /// Resolve the album identity each group would commit to, so we can match
 /// it against existing rows. Mirrors the worker's own resolution: MB album
-/// for AcceptMb (looked up by `(mb_title, mb_artist)`), as-is album for
-/// AcceptAsIs with a "real album" signature, None otherwise.
+/// for AcceptMb (looked up by MBID first, then `(mb_title, mb_artist)`),
+/// as-is album for AcceptAsIs with a "real album" signature, None otherwise.
 fn target_album_id_for_group(conn: &Connection, group: &ImportGroup) -> Result<Option<i64>> {
     match group.action {
         GroupAction::AcceptMb => {
@@ -181,6 +192,11 @@ fn target_album_id_for_group(conn: &Connection, group: &ImportGroup) -> Result<O
             let Some(cand) = group.mb_candidates.get(idx) else {
                 return Ok(None);
             };
+            if !cand.release.id.is_empty()
+                && let Some(id) = lookup_album_by_mbid(conn, &cand.release.id)?
+            {
+                return Ok(Some(id));
+            }
             lookup_album(conn, &cand.release.title, Some(&cand.release.artist))
         }
         GroupAction::AcceptAsIs => {
@@ -268,7 +284,8 @@ fn album_keys_for_existing_track(t: &crate::db::queries::ExistingTrackRef) -> Ve
     if let Some(id) = t.album_id {
         keys.push(format!("db:{}", id));
     }
-    if let (Some(album), Some(artist)) = (t.album_title.as_deref(), t.artist.as_deref()) {
+    let album_artist = t.album_artist.as_deref().or(t.artist.as_deref());
+    if let (Some(album), Some(artist)) = (t.album_title.as_deref(), album_artist) {
         keys.push(format!(
             "tag:{}|{}",
             normalize_album_token(album),
@@ -316,6 +333,18 @@ fn normalized_title(group: &ImportGroup, track_idx: usize) -> Option<String> {
     if norm.is_empty() { None } else { Some(norm) }
 }
 
+/// Find an existing album row by MusicBrainz release MBID.
+fn lookup_album_by_mbid(conn: &Connection, mbid: &str) -> Result<Option<i64>> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM albums WHERE mbid = ?1 LIMIT 1",
+            [mbid],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(id)
+}
+
 /// Find an existing album row by title + album_artist. Returns None if
 /// absent — detection then treats the group as "new album, nothing to
 /// clash with in the library".
@@ -330,13 +359,30 @@ fn lookup_album(conn: &Connection, title: &str, album_artist: Option<&str>) -> R
     Ok(id)
 }
 
+/// Precompute MB track pairing for an `AcceptMb` group when its selected
+/// candidate already has a fetched tracklist.
+fn mb_pairing_for_group(group: &ImportGroup) -> Vec<Option<usize>> {
+    if group.action != GroupAction::AcceptMb {
+        return Vec::new();
+    }
+    let Some(cand_idx) = group.selected_candidate else {
+        return Vec::new();
+    };
+    let Some(cand) = group.mb_candidates.get(cand_idx) else {
+        return Vec::new();
+    };
+    if cand.release.tracks.is_empty() {
+        return Vec::new();
+    }
+    super::worker::match_group_to_mb(&group.tracks, &cand.release.tracks)
+}
+
 /// Detect duplicate conflicts for an about-to-run import.
 ///
-/// Runs two passes: album-slot (DB-only), then recording MBID (needs the
-/// group's MB release to have been fetched). The second pass only fires
-/// for `(group, track)` pairs that the first pass left alone — MBID only
-/// disambiguates, it never emits a second conflict for a pair that
-/// album-slot already covered.
+/// Runs three passes: album-slot (DB-only), recording MBID (needs the
+/// group's MB release to have been fetched), and cross-group album+title.
+/// Later passes only fire for `(group, track)` pairs that earlier passes
+/// left alone.
 pub fn detect(
     conn: &Connection,
     music_dir: &std::path::Path,
@@ -349,6 +395,11 @@ pub fn detect(
     // (group_idx, track_idx) pairs already flagged by the album-slot pass —
     // the MBID pass skips them.
     let mut flagged: HashSet<(usize, usize)> = HashSet::new();
+
+    // Precompute MB pairings once per group so Pass 1 (effective disc/track
+    // slots) and Pass 2 (recording MBIDs) agree with the import worker.
+    let group_mb_pairings: Vec<Vec<Option<usize>>> =
+        groups.iter().map(mb_pairing_for_group).collect();
 
     // Album identity tokens per group. Computed once and shared between
     // the MBID pass (pass 2) and the album+title pass (pass 3) — both
@@ -377,15 +428,35 @@ pub fn detect(
         let Some(album_id) = album_id else {
             continue;
         };
+        let mb_tracks = (group.action == GroupAction::AcceptMb)
+            .then(|| {
+                group
+                    .selected_candidate
+                    .and_then(|idx| group.mb_candidates.get(idx))
+                    .map(|c| c.release.tracks.as_slice())
+            })
+            .flatten();
 
         for (ti, (track, _tag)) in group.tracks.iter().enumerate() {
-            let Some(pos) = track.track_number else {
-                continue;
+            let mb_track = mb_tracks.and_then(|tracks| {
+                group_mb_pairings[gi]
+                    .get(ti)
+                    .and_then(|o| *o)
+                    .and_then(|mi| tracks.get(mi))
+            });
+            let (disc, pos) = if let Some(mbt) = mb_track
+                && mbt.position > 0
+            {
+                (mbt.disc.max(1), mbt.position)
+            } else {
+                let Some(pos) = track.track_number else {
+                    continue;
+                };
+                if pos == 0 {
+                    continue;
+                }
+                (track.disc_number, pos)
             };
-            if pos == 0 {
-                continue;
-            }
-            let disc = track.disc_number;
             let key = (album_id, disc, pos);
             let new_ref = BatchTrackRef {
                 group: gi,
@@ -398,7 +469,7 @@ pub fn detect(
             {
                 conflicts.push(Conflict {
                     new: new_ref,
-                    other: DupOther::Library(existing),
+                    other: DupOther::Library(Box::new(existing)),
                     signal: DupSignal::AlbumSlot,
                 });
                 flagged.insert((gi, ti));
@@ -425,23 +496,11 @@ pub fn detect(
     }
 
     // ── Pass 2: recording MBID ────────────────────────────────────────
-    // Maps recording_id → first batch track that claimed it. Scoped to
-    // this pass so album-slot hits don't accidentally suppress it.
-    //
-    // Recording IDs are precomputed per group using the *same* greedy
-    // pairing the worker uses at import time (taken[]-tracked, so each
-    // MB track can only be claimed once). Doing it per-track with
-    // `iter().find(|t| t.position == pos)` was the old bug: on multi-disc
-    // releases MbTrack positions aren't globally unique (MB reports
-    // per-disc positions, flattened into release.tracks), so disc-2 pos=1
-    // would spuriously share a recording_id with disc-1 pos=1 — producing
-    // phantom intra-group MBID conflicts for every disc-2 track.
-    // Gating on shared album_key is what keeps a recording that's
-    // legitimately published on multiple releases (single → best-of →
-    // special edition) from raising a conflict every time. The same
-    // MBID across *different* albums is a re-release, not a duplicate.
-    let group_rec_ids: Vec<Vec<Option<String>>> =
-        groups.iter().map(recording_ids_for_group).collect();
+    let group_rec_ids: Vec<Vec<Option<String>>> = groups
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| recording_ids_for_group_with_pairing(g, &group_mb_pairings[gi]))
+        .collect();
     // Maps recording_id → list of (album_keys, BatchTrackRef) claims so
     // a later track only matches an earlier one when they actually share
     // an album.
@@ -463,23 +522,27 @@ pub fn detect(
                 index: ti,
             };
 
-            // Library dup by MBID? Only counts when the existing track
-            // belongs to the same album the user is importing into.
-            if let Some(existing) = queries::find_track_by_mbid(conn, music_dir, &recording_id)? {
-                let existing_keys = album_keys_for_existing_track(&existing);
-                if shares_key(&existing_keys, group_keys) {
-                    conflicts.push(Conflict {
-                        new: new_ref,
-                        other: DupOther::Library(existing),
-                        signal: DupSignal::Mbid,
-                    });
-                    flagged.insert((gi, ti));
-                    batch_mbid_claims
-                        .entry(recording_id)
-                        .or_default()
-                        .push((group_keys.clone(), new_ref));
-                    continue;
-                }
+            // Library dup by MBID? Check ALL library rows sharing this
+            // recording_id so a hit on an unrelated single doesn't mask a
+            // real duplicate on the target album.
+            let matching_existing = queries::find_track_by_mbid(conn, music_dir, &recording_id)?
+                .into_iter()
+                .find(|existing| {
+                    let existing_keys = album_keys_for_existing_track(existing);
+                    shares_key(&existing_keys, group_keys)
+                });
+            if let Some(existing) = matching_existing {
+                conflicts.push(Conflict {
+                    new: new_ref,
+                    other: DupOther::Library(Box::new(existing)),
+                    signal: DupSignal::Mbid,
+                });
+                flagged.insert((gi, ti));
+                batch_mbid_claims
+                    .entry(recording_id)
+                    .or_default()
+                    .push((group_keys.clone(), new_ref));
+                continue;
             }
 
             // Intra-batch dup by MBID? Only when the two batch groups
@@ -647,9 +710,12 @@ pub fn detect(
 /// selected candidate, or whose release hasn't been fetched yet
 /// (`release.tracks` empty — this is the pre-fetch state that the full
 /// release fetch populates).
-fn recording_ids_for_group(group: &ImportGroup) -> Vec<Option<String>> {
+fn recording_ids_for_group_with_pairing(
+    group: &ImportGroup,
+    pairing: &[Option<usize>],
+) -> Vec<Option<String>> {
     let empty = vec![None; group.tracks.len()];
-    if group.action != GroupAction::AcceptMb {
+    if group.action != GroupAction::AcceptMb || pairing.is_empty() {
         return empty;
     }
     let Some(cand_idx) = group.selected_candidate else {
@@ -661,10 +727,9 @@ fn recording_ids_for_group(group: &ImportGroup) -> Vec<Option<String>> {
     if cand.release.tracks.is_empty() {
         return empty;
     }
-    let pairing = super::worker::match_group_to_mb(&group.tracks, &cand.release.tracks);
     pairing
-        .into_iter()
-        .map(|mi| {
+        .iter()
+        .map(|&mi| {
             let mt = cand.release.tracks.get(mi?)?;
             if mt.recording_id.is_empty() {
                 None
@@ -969,6 +1034,7 @@ mod tests {
             title: "Old".to_string(),
             artist: None,
             album_title: None,
+            album_artist: None,
             track_number: Some(5),
             disc_number: 1,
             duration_ms: None,
@@ -986,7 +1052,7 @@ mod tests {
         );
         let conflicts = vec![Conflict {
             new: BatchTrackRef { group: 0, index: 0 },
-            other: DupOther::Library(existing),
+            other: DupOther::Library(Box::new(existing)),
             signal: DupSignal::AlbumSlot,
         }];
         let plans = plan_from_decisions(&[g], &conflicts, &[ConflictDecision::KeepNew]);
@@ -1007,6 +1073,7 @@ mod tests {
             title: "Old".to_string(),
             artist: None,
             album_title: None,
+            album_artist: None,
             track_number: Some(5),
             disc_number: 1,
             duration_ms: None,
@@ -1019,7 +1086,7 @@ mod tests {
         };
         let conflicts = vec![Conflict {
             new: BatchTrackRef { group: 0, index: 0 },
-            other: DupOther::Library(existing),
+            other: DupOther::Library(Box::new(existing)),
             signal: DupSignal::AlbumSlot,
         }];
         let plans = plan_from_decisions(&[g], &conflicts, &[ConflictDecision::KeepOther]);
@@ -1045,6 +1112,66 @@ mod tests {
         let plans = plan_from_decisions(&[g], &conflicts, &[ConflictDecision::KeepNew]);
         assert!(plans[0][0].skip, "earlier batch track dropped");
         assert!(!plans[0][1].skip, "newer batch track kept");
+    }
+
+    #[test]
+    fn plan_from_decisions_transfers_library_replacement_on_three_way_conflict() {
+        // Track A replaces library track #42, then track B supersedes track A.
+        // Without transferring `replace_existing` from A to B, track A is
+        // skipped and library track #42 would survive alongside B.
+        let existing = ExistingTrackRef {
+            id: 42,
+            album_id: Some(1),
+            title: "Old".to_string(),
+            artist: None,
+            album_title: None,
+            album_artist: None,
+            track_number: Some(5),
+            disc_number: 1,
+            duration_ms: None,
+            bitrate: None,
+            file_format: "flac".to_string(),
+            file_path: "/lib/05.flac".to_string(),
+            file_size: None,
+            mbid: None,
+            tag_status: "matched".to_string(),
+        };
+        let g = group(
+            "Album",
+            GroupAction::AcceptAsIs,
+            vec![
+                track("A", Some(5), "/in/a.flac"),
+                track("B", Some(5), "/in/b.flac"),
+            ],
+        );
+        let conflicts = vec![
+            Conflict {
+                new: BatchTrackRef { group: 0, index: 0 },
+                other: DupOther::Library(Box::new(existing)),
+                signal: DupSignal::AlbumSlot,
+            },
+            Conflict {
+                new: BatchTrackRef { group: 0, index: 1 },
+                other: DupOther::Batch(BatchTrackRef { group: 0, index: 0 }),
+                signal: DupSignal::AlbumSlot,
+            },
+        ];
+        let plans = plan_from_decisions(
+            &[g],
+            &conflicts,
+            &[ConflictDecision::KeepNew, ConflictDecision::KeepNew],
+        );
+        assert!(plans[0][0].skip, "superseded track A must be skipped");
+        assert!(
+            plans[0][0].replace_existing.is_none(),
+            "skipped track A must not hold the replacement"
+        );
+        assert!(!plans[0][1].skip, "winning track B must be imported");
+        assert_eq!(
+            plans[0][1].replace_existing.as_ref().map(|e| e.id),
+            Some(42),
+            "winning track B must inherit library replacement #42"
+        );
     }
 
     // ── MBID-pass helpers & tests ──────────────────────────────────────

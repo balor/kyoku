@@ -82,6 +82,22 @@ pub struct App {
 
 impl App {
     pub fn new(conn: Connection, settings: Settings, theme: &'static Theme) -> Self {
+        Self::new_with_covers(conn, settings, theme, CoverRegistry::new())
+    }
+
+    /// Construct an `App` with cover previews disabled (no stdio terminal probe),
+    /// suitable for deterministic headless TUI integration tests.
+    #[allow(dead_code)]
+    pub fn new_headless(conn: Connection, settings: Settings, theme: &'static Theme) -> Self {
+        Self::new_with_covers(conn, settings, theme, CoverRegistry::headless())
+    }
+
+    fn new_with_covers(
+        conn: Connection,
+        settings: Settings,
+        theme: &'static Theme,
+        covers: CoverRegistry,
+    ) -> Self {
         let track_count = queries::count_tracks(&conn).unwrap_or(0);
 
         let mut app = Self {
@@ -108,7 +124,7 @@ impl App {
 
             editor_return_to: None,
 
-            covers: CoverRegistry::new(),
+            covers,
 
             mouse_areas: MouseAreas::default(),
             last_click: None,
@@ -134,6 +150,8 @@ impl App {
         if key.kind != event::KeyEventKind::Press {
             return AppAction::None;
         }
+        // Any keyboard action breaks a double-click sequence.
+        self.last_click = None;
 
         // Help overlay captures all input when visible
         if self.help.visible {
@@ -260,8 +278,11 @@ impl App {
         // while the user isn't pressing keys. Cheap no-op when nothing is
         // pending.
         if matches!(self.view, AppView::AlbumDetail { .. }) {
-            self.album_detail
-                .tick(&self.conn, &self.settings.library.music_dir);
+            self.album_detail.tick(
+                &self.conn,
+                &self.settings.library.music_dir,
+                &mut self.covers,
+            );
         }
     }
 }

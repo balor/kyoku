@@ -56,6 +56,9 @@ impl App {
         if self.current_view_has_popup() {
             return AppAction::None;
         }
+        // Scrolling shifts which item sits under the cursor, so break any
+        // pending double-click sequence.
+        self.last_click = None;
         match &self.view {
             AppView::Library => self.library.scroll_by(delta),
             AppView::Collections => self.collections.scroll_by(delta),
@@ -69,34 +72,43 @@ impl App {
     }
 
     fn handle_click(&mut self, x: u16, y: u16) -> AppAction {
-        // Status-bar hints act exactly like pressing the key they label.
-        let hint = self
-            .mouse_areas
-            .status_hints
-            .iter()
-            .find(|(rect, _)| rect.contains(Position::new(x, y)))
-            .map(|(_, key)| key.clone());
-        if let Some(hint) = hint {
-            if let Some(key) = key_from_hint(&hint) {
-                return self.handle_event(Event::Key(key));
-            }
+        // Ignore mouse clicks (other than the modal `[x]` button handled in
+        // `handle_mouse`) while a modal popup or the search bar owns input.
+        if self.current_view_has_popup() {
             return AppAction::None;
+        }
+
+        // Status-bar hints act like pressing the key they label, except when
+        // the search bar is focused (where dispatching e.g. 'd' or 'q' would
+        // type into the search input instead of invoking the hint action).
+        if !self.search.focused {
+            let hint = self
+                .mouse_areas
+                .status_hints
+                .iter()
+                .find(|(rect, _)| rect.contains(Position::new(x, y)))
+                .map(|(_, key)| key.clone());
+            if let Some(hint) = hint {
+                self.last_click = None;
+                if let Some(key) = key_from_hint(&hint) {
+                    return self.handle_event(Event::Key(key));
+                }
+                return AppAction::None;
+            }
         }
 
         let double = self.register_click(x, y);
 
         // Search bar focuses on click.
         if self.mouse_areas.search_bar.contains(Position::new(x, y)) {
-            if self.view_supports_search() && !self.current_view_has_popup() {
+            if self.view_supports_search() {
                 self.search.focused = true;
             }
             return AppAction::None;
         }
 
         // The tab indicator toggles between Albums and Collections.
-        if self.mouse_areas.tab_indicator.contains(Position::new(x, y))
-            && !self.current_view_has_popup()
-        {
+        if self.mouse_areas.tab_indicator.contains(Position::new(x, y)) {
             match self.view {
                 AppView::Library => self.switch_view(AppView::Collections),
                 AppView::Collections => self.switch_view(AppView::Library),
@@ -106,9 +118,7 @@ impl App {
         }
 
         // The header inbox badge opens the import wizard.
-        if self.mouse_areas.inbox.contains(Position::new(x, y))
-            && !self.current_view_has_popup()
-        {
+        if self.mouse_areas.inbox.contains(Position::new(x, y)) {
             self.switch_view(AppView::Import);
             return AppAction::None;
         }
@@ -121,46 +131,36 @@ impl App {
         let edit = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
         match &self.view {
             AppView::Library => {
-                if self.library.has_popup() {
-                    return AppAction::None;
-                }
                 // Column-header clicks sort (active column toggles direction).
                 if self.library.sort_header_at(x, y) {
+                    self.last_click = None;
                     return self.process_library_action(LibraryAction::SortChanged);
                 }
-                if self.library.select_at_y(y) && double {
+                if self.library.select_at(x, y) && double {
                     return self.handle_library_key(confirm);
                 }
                 AppAction::None
             }
             AppView::Collections => {
-                if self.collections.has_popup() {
-                    return AppAction::None;
-                }
                 // Column-header clicks sort (active column toggles direction).
                 if self.collections.sort_header_at(x, y) {
+                    self.last_click = None;
                     self.reload_collections();
                     return AppAction::None;
                 }
-                if self.collections.select_at_y(y) && double {
+                if self.collections.select_at(x, y) && double {
                     return self.handle_collections_key(confirm);
                 }
                 AppAction::None
             }
             AppView::AlbumDetail { .. } | AppView::LooseTracks => {
-                if self.album_detail.has_popup() {
-                    return AppAction::None;
-                }
-                if self.album_detail.select_at_y(y) && double {
+                if self.album_detail.select_at(x, y) && double {
                     return self.handle_detail_key(edit);
                 }
                 AppAction::None
             }
             AppView::CollectionDetail { .. } => {
-                if self.collection_detail.has_popup() {
-                    return AppAction::None;
-                }
-                if self.collection_detail.select_at_y(y) && double {
+                if self.collection_detail.select_at(x, y) && double {
                     return self.handle_collection_detail_key(edit);
                 }
                 AppAction::None
@@ -171,21 +171,28 @@ impl App {
 
     fn handle_global_search_mouse(&mut self, mouse: MouseEvent) -> AppAction {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.global_search.scroll_by(-WHEEL_LINES),
-            MouseEventKind::ScrollDown => self.global_search.scroll_by(WHEEL_LINES),
+            MouseEventKind::ScrollUp => {
+                self.last_click = None;
+                self.global_search.scroll_by(-WHEEL_LINES);
+            }
+            MouseEventKind::ScrollDown => {
+                self.last_click = None;
+                self.global_search.scroll_by(WHEEL_LINES);
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let pos = Position::new(mouse.column, mouse.row);
                 // Clicking outside the overlay dismisses it.
                 if !self.mouse_areas.global_search.contains(pos) {
+                    self.last_click = None;
                     return self.handle_global_search_action(GlobalSearchAction::Close);
                 }
                 let double = self.register_click(mouse.column, mouse.row);
-                if self.global_search.select_at_y(mouse.row) && double {
+                if self.global_search.select_at(mouse.column, mouse.row) && double {
                     let confirm = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
                     let music_dir = self.settings.library.music_dir.clone();
-                    let action =
-                        self.global_search
-                            .handle_key(confirm, &self.conn, &music_dir);
+                    let action = self
+                        .global_search
+                        .handle_key(confirm, &self.conn, &music_dir);
                     return self.handle_global_search_action(action);
                 }
             }
@@ -195,13 +202,15 @@ impl App {
     }
 
     /// Register a left-click and return whether it completes a double-click
-    /// (same cell as the previous click, within the threshold).
+    /// (same cell as the previous click, within the threshold). Resets
+    /// `last_click` when a double-click fires so a triple-click doesn't fire
+    /// a second double-click.
     fn register_click(&mut self, x: u16, y: u16) -> bool {
         let now = Instant::now();
         let double = self.last_click.is_some_and(|(t, lx, ly)| {
             now.duration_since(t) < Duration::from_millis(DOUBLE_CLICK_MS) && lx == x && ly == y
         });
-        self.last_click = Some((now, x, y));
+        self.last_click = if double { None } else { Some((now, x, y)) };
         double
     }
 }

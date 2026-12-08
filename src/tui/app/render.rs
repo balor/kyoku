@@ -23,9 +23,7 @@ impl App {
         match &self.view {
             AppView::Library => self.render_library(frame, area),
             AppView::Collections => self.render_collections(frame, area),
-            AppView::AlbumDetail { .. } | AppView::LooseTracks => {
-                self.render_detail(frame, area)
-            }
+            AppView::AlbumDetail { .. } | AppView::LooseTracks => self.render_detail(frame, area),
             AppView::CollectionDetail { .. } => self.render_collection_detail(frame, area),
             AppView::Import => self.render_import(frame, area),
             AppView::Editor { .. } => self.render_editor(frame, area),
@@ -57,9 +55,7 @@ impl App {
             let close = Rect::new(rect.right().saturating_sub(5), rect.y, 4, 1);
             let button = Paragraph::new(Span::styled(
                 " [x]",
-                Style::default()
-                    .fg(self.theme.fg_muted)
-                    .bg(self.theme.bg),
+                Style::default().fg(self.theme.fg_muted).bg(self.theme.bg),
             ));
             frame.render_widget(button, close);
             self.mouse_areas.modal_close = close;
@@ -115,10 +111,7 @@ impl App {
 
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(search_width),
-                Constraint::Min(0),
-            ])
+            .constraints([Constraint::Length(search_width), Constraint::Min(0)])
             .split(area);
 
         self.search.render(frame, chunks[0], self.theme);
@@ -146,7 +139,7 @@ impl App {
             .constraints([
                 Constraint::Length(2), // header
                 Constraint::Length(1), // search bar
-                Constraint::Min(5),   // table
+                Constraint::Min(5),    // table
                 Constraint::Length(1), // detail bar
                 Constraint::Length(1), // status bar
             ])
@@ -181,7 +174,7 @@ impl App {
             .constraints([
                 Constraint::Length(2), // header
                 Constraint::Length(1), // search bar
-                Constraint::Min(5),   // table
+                Constraint::Min(5),    // table
                 Constraint::Length(1), // detail bar
                 Constraint::Length(1), // status bar
             ])
@@ -216,7 +209,7 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // search bar
-                Constraint::Min(5),   // content
+                Constraint::Min(5),    // content
                 Constraint::Length(1), // status bar
             ])
             .split(area);
@@ -255,15 +248,14 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // search bar
-                Constraint::Min(5),   // content
+                Constraint::Min(5),    // content
                 Constraint::Length(1), // status bar
             ])
             .split(area);
 
         self.search.render(frame, chunks[0], self.theme);
         self.mouse_areas.search_bar = chunks[0];
-        self.collection_detail
-            .render(frame, chunks[1], self.theme);
+        self.collection_detail.render(frame, chunks[1], self.theme);
         self.mouse_areas.modal_close = self.collection_detail.modal_close;
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
@@ -287,7 +279,7 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(5),   // content
+                Constraint::Min(5),    // content
                 Constraint::Length(1), // status bar
             ])
             .split(area);
@@ -308,7 +300,7 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(5),   // content
+                Constraint::Min(5),    // content
                 Constraint::Length(1), // status bar
             ])
             .split(area);
@@ -321,11 +313,7 @@ impl App {
             frame,
             chunks[1],
             self.theme,
-            &[
-                ("Enter", "edit field"),
-                ("Tab", "next"),
-                ("Ctrl+S", "save"),
-            ],
+            &[("Enter", "edit field"), ("Tab", "next"), ("Ctrl+S", "save")],
         );
     }
 

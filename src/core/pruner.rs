@@ -181,7 +181,13 @@ pub fn plan_delete_albums(
                 .find(|copy| Path::new(copy.as_str()).exists())
             {
                 plan.promote_paths.push((info.track_id, copy.clone()));
-                if !info.file_path.is_empty() && info.file_path != *copy {
+                if !info.file_path.is_empty()
+                    && info.file_path != *copy
+                    && !crate::core::organizer::same_file(
+                        Path::new(&info.file_path),
+                        Path::new(copy.as_str()),
+                    )
+                {
                     classify_file(
                         &mut plan,
                         PathBuf::from(&info.file_path),
@@ -218,10 +224,35 @@ pub fn plan_delete_albums(
     plan.album_ids.sort_unstable();
     plan.album_ids.dedup();
 
+    // Collect cover paths still referenced by albums NOT being deleted so
+    // shared cover files (e.g. two albums pointing at the same folder) are
+    // never unlinked out from under a surviving album.
+    let surviving_covers: Vec<PathBuf> = {
+        let mut stmt =
+            conn.prepare("SELECT id, cover_art_path FROM albums WHERE cover_art_path IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut paths = Vec::new();
+        for r in rows {
+            let (aid, raw) = r?;
+            if plan.album_ids.binary_search(&aid).is_err() {
+                paths.push(crate::core::paths::from_db_path(&raw, music_dir));
+            }
+        }
+        paths
+    };
+
     let planned_album_ids = plan.album_ids.clone();
     for aid in planned_album_ids {
         if let Some(path) = queries::get_album_cover_path(conn, music_dir, aid)? {
-            classify_cover_file(&mut plan, PathBuf::from(path), managed_roots);
+            let cover_path = PathBuf::from(path);
+            let shared = surviving_covers.iter().any(|other| {
+                other == &cover_path || crate::core::organizer::same_file(other, &cover_path)
+            });
+            if !shared {
+                classify_cover_file(&mut plan, cover_path, managed_roots);
+            }
         }
     }
     plan.cover_files_to_delete.sort();

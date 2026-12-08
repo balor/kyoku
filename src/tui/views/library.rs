@@ -92,22 +92,36 @@ impl LibraryView {
         music_dir: &Path,
         search: Option<&str>,
     ) -> Result<()> {
+        let prev_album_id = self.albums.get(self.selected).map(|a| a.id);
+        let prev_was_loose = self.loose_count > 0 && self.selected == self.albums.len();
         self.selection.clear();
         self.pending_delete = None;
-        if let Some(query) = search
-            && !query.is_empty()
-        {
-            self.albums = queries::search_albums(conn, music_dir, query, 500)?;
+        if let Some(query) = search.map(str::trim).filter(|q| !q.is_empty()) {
+            self.albums = queries::search_albums(
+                conn,
+                music_dir,
+                query,
+                self.sort,
+                self.sort_ascending,
+                500,
+            )?;
             self.total_albums = self.albums.len();
             self.loose_count = 0;
-            self.clamp_selection();
-            return Ok(());
+        } else {
+            self.albums =
+                queries::list_albums(conn, music_dir, self.sort, self.sort_ascending, 0, 500)?;
+            self.total_albums = self.albums.len();
+            self.loose_count = queries::count_loose_tracks(conn)?;
         }
-        self.albums =
-            queries::list_albums(conn, music_dir, self.sort, self.sort_ascending, 0, 500)?;
-        self.total_albums = self.albums.len();
-        self.loose_count = queries::count_loose_tracks(conn)?;
-        self.clamp_selection();
+        if let Some(id) = prev_album_id
+            && let Some(pos) = self.albums.iter().position(|a| a.id == id)
+        {
+            self.selected = pos;
+        } else if prev_was_loose && self.loose_count > 0 {
+            self.selected = self.albums.len();
+        } else {
+            self.clamp_selection();
+        }
         Ok(())
     }
 
@@ -162,13 +176,13 @@ impl LibraryView {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
     }
 
-    /// Select the list row at terminal row `y`. Returns true when a data row
-    /// was hit (false for border/header/out-of-range clicks).
-    pub fn select_at_y(&mut self, y: u16) -> bool {
+    /// Select the list row at terminal cell `(x, y)`. Returns true when a data
+    /// row was hit (false for border/header/out-of-range clicks).
+    pub fn select_at(&mut self, x: u16, y: u16) -> bool {
         // Rows render below the table's top border and header row.
         let header_rows = 2;
         let count = self.item_count();
-        match crate::tui::mouse::row_at_y(self.table_area, header_rows, self.scroll_offset, y) {
+        match crate::tui::mouse::row_at(self.table_area, header_rows, self.scroll_offset, x, y) {
             Some(row) if row < count => {
                 self.selected = row;
                 true
@@ -422,34 +436,33 @@ impl LibraryView {
                 Vec::new()
             };
 
-            let (items, context): (Vec<crate::core::player::PlayItem>, String) =
-                if !album_ids.is_empty() {
-                    let mut items = Vec::new();
-                    let mut names = Vec::new();
-                    for id in &album_ids {
-                        if let Ok(tracks) = crate::core::player::album_items(conn, music_dir, *id)
-                        {
-                            items.extend(tracks);
-                        }
-                        if let Some(a) = self.albums.iter().find(|a| &a.id == id) {
-                            names.push(a.title.clone());
-                        }
+            let (items, context): (Vec<crate::core::player::PlayItem>, String) = if !album_ids
+                .is_empty()
+            {
+                let mut items = Vec::new();
+                let mut names = Vec::new();
+                for id in &album_ids {
+                    if let Ok(tracks) = crate::core::player::album_items(conn, music_dir, *id) {
+                        items.extend(tracks);
                     }
-                    let context = if names.len() == 1 {
-                        names.pop().unwrap_or_default()
-                    } else {
-                        format!("{} albums", names.len())
-                    };
-                    (items, context)
+                    if let Some(a) = self.albums.iter().find(|a| &a.id == id) {
+                        names.push(a.title.clone());
+                    }
+                }
+                let context = if names.len() == 1 {
+                    names.pop().unwrap_or_default()
                 } else {
-                    // [loose] virtual row.
-                    let rows = queries::list_loose_tracks(conn, music_dir, 0, 5000)
-                        .unwrap_or_default();
-                    (
-                        crate::core::player::items_from_rows(&rows, None),
-                        "loose tracks".to_string(),
-                    )
+                    format!("{} albums", names.len())
                 };
+                (items, context)
+            } else {
+                // [loose] virtual row.
+                let rows = queries::list_loose_tracks(conn, music_dir, 0, 5000).unwrap_or_default();
+                (
+                    crate::core::player::items_from_rows(&rows, None),
+                    "loose tracks".to_string(),
+                )
+            };
 
             self.notice = Some(match crate::core::player::play(settings, items) {
                 Ok(outcome) => crate::core::player::outcome_notice(&outcome, &context),
@@ -492,126 +505,125 @@ impl LibraryView {
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(theme.bg));
             frame.render_widget(msg, centered);
-            return;
-        }
+        } else {
+            // Top border separates the search bar from the table header.
+            let visible_height = area.height.saturating_sub(2) as usize; // -1 border, -1 header
 
-        // Top border separates the search bar from the table header.
-        let visible_height = area.height.saturating_sub(2) as usize; // -1 border, -1 header
+            // Symmetric scrolloff = 1: keep 1 row visible above and below the
+            // cursor whenever there's content to show in those slots. Persist
+            // the result so navigation stays sticky frame-to-frame.
+            self.scroll_offset =
+                compute_scroll_offset(self.selected, self.scroll_offset, visible_height);
+            let scroll_offset = self.scroll_offset;
 
-        // Symmetric scrolloff = 1: keep 1 row visible above and below the
-        // cursor whenever there's content to show in those slots. Persist
-        // the result so navigation stays sticky frame-to-frame.
-        self.scroll_offset =
-            compute_scroll_offset(self.selected, self.scroll_offset, visible_height);
-        let scroll_offset = self.scroll_offset;
+            // Build rows
+            let mut rows: Vec<Row> = Vec::new();
+            let count = self.item_count();
 
-        // Build rows
-        let mut rows: Vec<Row> = Vec::new();
-        let count = self.item_count();
+            for i in scroll_offset..count.min(scroll_offset + visible_height) {
+                let is_selected = i == self.selected;
 
-        for i in scroll_offset..count.min(scroll_offset + visible_height) {
-            let is_selected = i == self.selected;
+                let row = if i < self.albums.len() {
+                    let album = &self.albums[i];
+                    let artist = album.album_artist.as_deref().unwrap_or("(unknown)");
+                    let year = album.year.map(|y| y.to_string()).unwrap_or_default();
+                    let fmt = abbreviate_formats(&album.formats);
+                    let gutter_span = if self.selection.contains(album.id) {
+                        Span::styled("▎", Style::default().fg(theme.accent))
+                    } else {
+                        Span::raw(" ")
+                    };
 
-            let row = if i < self.albums.len() {
-                let album = &self.albums[i];
-                let artist = album.album_artist.as_deref().unwrap_or("(unknown)");
-                let year = album.year.map(|y| y.to_string()).unwrap_or_default();
-                let fmt = abbreviate_formats(&album.formats);
-                let gutter_span = if self.selection.contains(album.id) {
-                    Span::styled("▎", Style::default().fg(theme.accent))
+                    Row::new(vec![
+                        Cell::from(gutter_span),
+                        Cell::from(artist.to_string()),
+                        Cell::from(album.title.clone()),
+                        track_table::year_cell(year),
+                        track_table::count_cell(album.track_count),
+                        Cell::from(fmt),
+                    ])
                 } else {
-                    Span::raw(" ")
+                    // [loose] entry
+                    Row::new(vec![
+                        Cell::from(" "),
+                        Cell::from(Span::styled("[loose]", Style::default().fg(theme.fg_muted))),
+                        Cell::from(Span::styled(
+                            format!("{} unalbumed tracks", self.loose_count),
+                            Style::default().fg(theme.fg_muted),
+                        )),
+                        track_table::year_cell(""),
+                        track_table::count_cell(self.loose_count),
+                        Cell::from("mix"),
+                    ])
                 };
 
-                Row::new(vec![
-                    Cell::from(gutter_span),
-                    Cell::from(artist.to_string()),
-                    Cell::from(album.title.clone()),
-                    track_table::year_cell(year),
-                    track_table::count_cell(album.track_count),
-                    Cell::from(fmt),
-                ])
-            } else {
-                // [loose] entry
-                Row::new(vec![
-                    Cell::from(" "),
-                    Cell::from(Span::styled("[loose]", Style::default().fg(theme.fg_muted))),
-                    Cell::from(Span::styled(
-                        format!("{} unalbumed tracks", self.loose_count),
-                        Style::default().fg(theme.fg_muted),
-                    )),
-                    track_table::year_cell(""),
-                    track_table::count_cell(self.loose_count),
-                    Cell::from("mix"),
-                ])
+                rows.push(row.style(track_table::row_style(theme, i, is_selected)));
+            }
+
+            // Mark the active sort column directly in its header instead of
+            // burning a screen row on a `[sort: ...]` indicator. ▲ = ascending,
+            // ▼ = descending.
+            let arrow = if self.sort_ascending { "▲" } else { "▼" };
+            let header_cell = |label: &str, sort_for: Option<AlbumSort>| {
+                let active = sort_for == Some(self.sort);
+                let text = if active {
+                    format!("{} {}", label, arrow)
+                } else {
+                    label.to_string()
+                };
+                let text = match sort_for {
+                    Some(AlbumSort::Year) => format!("{:>6}", text),
+                    Some(AlbumSort::TrackCount) => format!("{:>8}", text),
+                    _ => text,
+                };
+                let style = if active {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(theme.accent)
+                };
+                Cell::from(Span::styled(text, style))
             };
+            let header = Row::new(vec![
+                Cell::from(" "),
+                header_cell("Artist", Some(AlbumSort::Artist)),
+                header_cell("Album", Some(AlbumSort::Album)),
+                header_cell("Year", Some(AlbumSort::Year)),
+                header_cell("Tracks", Some(AlbumSort::TrackCount)),
+                header_cell("Fmt", Some(AlbumSort::Format)),
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD))
+            .bottom_margin(0);
 
-            rows.push(row.style(track_table::row_style(theme, i, is_selected)));
-        }
+            let table = Table::new(rows, track_table::album_list_widths())
+                .header(header)
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(theme.border)),
+                );
 
-        // Mark the active sort column directly in its header instead of
-        // burning a screen row on a `[sort: ...]` indicator. ▲ = ascending,
-        // ▼ = descending.
-        let arrow = if self.sort_ascending { "▲" } else { "▼" };
-        let header_cell = |label: &str, sort_for: Option<AlbumSort>| {
-            let active = sort_for == Some(self.sort);
-            let text = if active {
-                format!("{} {}", label, arrow)
-            } else {
-                label.to_string()
-            };
-            let text = match sort_for {
-                Some(AlbumSort::Year) => format!("{:>6}", text),
-                Some(AlbumSort::TrackCount) => format!("{:>8}", text),
-                _ => text,
-            };
-            let style = if active {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(theme.accent)
-            };
-            Cell::from(Span::styled(text, style))
-        };
-        let header = Row::new(vec![
-            Cell::from(" "),
-            header_cell("Artist", Some(AlbumSort::Artist)),
-            header_cell("Album", Some(AlbumSort::Album)),
-            header_cell("Year", Some(AlbumSort::Year)),
-            header_cell("Tracks", Some(AlbumSort::TrackCount)),
-            header_cell("Fmt", Some(AlbumSort::Format)),
-        ])
-        .style(Style::default().add_modifier(Modifier::BOLD))
-        .bottom_margin(0);
+            frame.render_widget(table, area);
 
-        let table = Table::new(rows, track_table::album_list_widths())
-            .header(header)
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(theme.border)),
-            );
-
-        frame.render_widget(table, area);
-
-        // Record sortable header rects for mouse clicks. Mirrors the Table
-        // widget's own layout: horizontal split with the same width
-        // constraints, default flex (start) and 1-column spacing, applied to
-        // the header row just below the table's top border.
-        let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
-        let cols = Layout::horizontal(track_table::album_list_widths())
-            .spacing(1)
-            .split(header_row);
-        for (idx, sort) in [
-            (1, AlbumSort::Artist),
-            (2, AlbumSort::Album),
-            (3, AlbumSort::Year),
-            (4, AlbumSort::TrackCount),
-            (5, AlbumSort::Format),
-        ] {
-            if let Some(rect) = cols.get(idx) {
-                self.header_sorts.push((*rect, sort));
+            // Record sortable header rects for mouse clicks. Mirrors the Table
+            // widget's own layout: horizontal split with the same width
+            // constraints, default flex (start) and 1-column spacing, applied to
+            // the header row just below the table's top border.
+            let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
+            let cols = Layout::horizontal(track_table::album_list_widths())
+                .spacing(1)
+                .split(header_row);
+            for (idx, sort) in [
+                (1, AlbumSort::Artist),
+                (2, AlbumSort::Album),
+                (3, AlbumSort::Year),
+                (4, AlbumSort::TrackCount),
+                (5, AlbumSort::Format),
+            ] {
+                if let Some(rect) = cols.get(idx) {
+                    self.header_sorts.push((*rect, sort));
+                }
             }
         }
 
@@ -627,14 +639,17 @@ impl LibraryView {
 
         // Organize preview popup
         if let Some(plan) = &self.organize_plan {
-            use crate::tui::widgets::organize_popup::{self, OrganizeView};
-            let (view, title, hint, width) = if self.organize_details {
+            use crate::tui::widgets::organize_popup::{self, OrganizePopupOptions, OrganizeView};
+            let nothing = plan.is_empty();
+            let (view, title, hint, width_pct) = if self.organize_details {
                 (
                     OrganizeView::Details,
                     "Organize Library — Details",
                     "Enter = apply · d = summary · j/k = scroll · Esc = back",
                     90,
                 )
+            } else if nothing {
+                (OrganizeView::Summary, "Organize Library", "Esc = close", 85)
             } else {
                 (
                     OrganizeView::Summary,
@@ -649,10 +664,12 @@ impl LibraryView {
                 theme,
                 plan,
                 &mut self.organize_scroll,
-                view,
-                title,
-                hint,
-                width,
+                OrganizePopupOptions {
+                    view,
+                    title,
+                    hint,
+                    width_pct,
+                },
             );
             self.organize_max_scroll = max_scroll;
             self.modal_close = close;

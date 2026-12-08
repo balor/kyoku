@@ -186,12 +186,8 @@ impl MbClient {
 
         if !clean_artist.trim().is_empty() {
             for title in &title_variants {
-                let releases = self.run_search_artist(
-                    &clean_artist,
-                    Some(title),
-                    fetch_limit,
-                    type_filter,
-                )?;
+                let releases =
+                    self.run_search_artist(&clean_artist, Some(title), fetch_limit, type_filter)?;
                 if let Some(hit) = gate_pass(releases, &mut weak_pool) {
                     return Ok(hit);
                 }
@@ -288,9 +284,8 @@ impl MbClient {
         }
 
         // Fallback 5: original artist (with punctuation) + album
-        if clean_artist != artist {
-            let releases =
-                self.run_search_artist(artist, Some(&clean_album), fetch_limit, None)?;
+        if !is_various_artists_label(artist) && clean_artist != artist {
+            let releases = self.run_search_artist(artist, Some(&clean_album), fetch_limit, None)?;
             if let Some(hit) = gate_pass(releases, &mut weak_pool) {
                 return Ok(hit);
             }
@@ -316,8 +311,7 @@ impl MbClient {
             return Ok(cached.clone());
         }
         let ids = self.fetch_artist_mbids_uncached(name, limit)?;
-        self.artist_mbid_cache
-            .insert(name.to_string(), ids.clone());
+        self.artist_mbid_cache.insert(name.to_string(), ids.clone());
         Ok(ids)
     }
 
@@ -417,20 +411,16 @@ impl MbClient {
     /// down the chain must still get their chance, and a garbage local
     /// search term shouldn't nuke the whole import review. Trimmed by the
     /// caller, so returning nothing here just moves to the next fallback.
-    fn run_release_query_lenient(
-        &mut self,
-        query: &str,
-        limit: u32,
-    ) -> Result<Vec<MbRelease>> {
+    fn run_release_query_lenient(&mut self, query: &str, limit: u32) -> Result<Vec<MbRelease>> {
         match self.run_release_query(query, limit) {
             Ok(releases) => Ok(releases),
             Err(e) => {
                 let msg = e.to_string();
                 // get_json_body formats MB rejections as
-                // "MB <op> failed: HTTP 4xx: <detail>". 4xx means MB
-                // refused the query itself — no point retrying, but the
-                // next fallback pass may still succeed.
-                if msg.contains("HTTP 4") {
+                // "MB <op> failed: HTTP 4xx: <detail>". Only HTTP 400 means
+                // MB rejected the Lucene query syntax itself; auth/rate-limit
+                // errors (403/429) must propagate rather than silently empty.
+                if msg.contains("HTTP 400") {
                     tracing::warn!("MB search query rejected, treating as empty: {}", msg);
                     Ok(Vec::new())
                 } else {
@@ -500,12 +490,19 @@ impl MbClient {
 
         let mut seen: std::collections::HashSet<String> =
             releases.iter().map(|r| r.id.clone()).collect();
+        let mut seen_rgs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut additions = Vec::new();
 
         for pseudo in pseudo_sources {
             let Some(rg_id) = pseudo.release_group_id.as_deref() else {
                 continue;
             };
+            if !seen_rgs.insert(rg_id.to_string()) {
+                continue;
+            }
+            if seen_rgs.len() > MAX_RG_YEAR_LOOKUPS {
+                break;
+            }
             match self.fetch_release_group_releases(rg_id, &pseudo) {
                 Ok(alternates) => {
                     for alt in alternates {
@@ -548,10 +545,7 @@ impl MbClient {
             ))
         })?;
 
-        let first_release_year = v["first-release-date"]
-            .as_str()
-            .and_then(|d| d.get(..4))
-            .and_then(|y| y.parse::<i32>().ok());
+        let first_release_year = parse_year_opt(v["first-release-date"].as_str());
 
         let mut releases: Vec<MbRelease> = v["releases"]
             .as_array()
@@ -566,15 +560,15 @@ impl MbClient {
                 {
                     return None;
                 }
-                let year = r["date"]
-                    .as_str()
-                    .or_else(|| {
-                        r["release-events"].as_array().and_then(|events| {
-                            events.iter().filter_map(|e| e["date"].as_str()).min()
-                        })
-                    })
-                    .and_then(|d| d.get(..4))
-                    .and_then(|y| y.parse::<i32>().ok())
+                let earliest_event = r["release-events"].as_array().and_then(|events| {
+                    events
+                        .iter()
+                        .filter_map(|e| e["date"].as_str())
+                        .filter_map(parse_year_str)
+                        .min()
+                });
+                let year = parse_year_opt(r["date"].as_str())
+                    .or(earliest_event)
                     .or(first_release_year);
 
                 Some(MbRelease {
@@ -585,8 +579,11 @@ impl MbClient {
                     country: r["country"].as_str().map(|s| s.to_string()),
                     label: source.label.clone(),
                     status,
-                    track_count: source.track_count,
-                    medium_count: source.medium_count,
+                    // Release-group listings don't include media/track counts;
+                    // leave 0 ("unknown") rather than fabricating the pseudo-
+                    // release's track/disc counts onto alternate pressings.
+                    track_count: 0,
+                    medium_count: 0,
                     tracks: Vec::new(),
                     api_score: source.api_score,
                     release_group_id: Some(rg_id.to_string()),
@@ -637,11 +634,7 @@ impl MbClient {
                     let fetched = match self.fetch_release_group_first_year(&rg_id) {
                         Ok(y) => y,
                         Err(e) => {
-                            tracing::debug!(
-                                "MB release-group {} year lookup failed: {}",
-                                rg_id,
-                                e
-                            );
+                            tracing::debug!("MB release-group {} year lookup failed: {}", rg_id, e);
                             None
                         }
                     };
@@ -654,25 +647,29 @@ impl MbClient {
             }
         }
 
-        // Years changed: the group signals derived from them are stale.
-        let years_n_rgs: Vec<(Option<i32>, Option<String>)> = releases
-            .iter()
-            .map(|r| (r.year, r.release_group_id.clone()))
-            .collect();
+        // Years changed: tighten `group_min_year` without discarding earlier
+        // minimums already derived from the full 100-entry search pool.
         let mut min_by_group: HashMap<String, i32> = HashMap::new();
-        for (year, rg) in &years_n_rgs {
-            if let (Some(y), Some(rg)) = (year, rg) {
+        for r in releases.iter() {
+            let Some(rg) = &r.release_group_id else {
+                continue;
+            };
+            let best = match (r.year, r.group_min_year) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(y) = best {
                 min_by_group
                     .entry(rg.clone())
-                    .and_modify(|m| *m = (*m).min(*y))
-                    .or_insert(*y);
+                    .and_modify(|m| *m = (*m).min(y))
+                    .or_insert(y);
             }
         }
         for r in releases.iter_mut() {
             if let Some(rg) = &r.release_group_id
-                && let Some(y) = min_by_group.get(rg)
+                && let Some(&y) = min_by_group.get(rg)
             {
-                r.group_min_year = Some(*y);
+                r.group_min_year = Some(r.group_min_year.map_or(y, |prev| prev.min(y)));
             }
         }
     }
@@ -808,13 +805,11 @@ impl MbClient {
     /// would be wasted rate-limit budget.
     fn get_artist_aliases(&mut self, mbid: &str, canonical: &str) -> Result<&[MbAlias]> {
         if crate::external::matching::is_pure_latin(canonical) {
-            // Still cache an empty slot so repeated lookups don't re-check.
-            self.artist_alias_cache.entry(mbid.to_string()).or_default();
-            return Ok(self
-                .artist_alias_cache
-                .get(mbid)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]));
+            // Return an empty slice WITHOUT inserting into `artist_alias_cache`:
+            // the same artist MBID may appear later on another track or release
+            // with a non-Latin credit, and caching `[]` here would permanently
+            // prevent fetching its real aliases.
+            return Ok(&[]);
         }
         if !self.artist_alias_cache.contains_key(mbid) {
             let aliases = self.fetch_artist_aliases(mbid)?;
@@ -842,9 +837,9 @@ impl MbClient {
     }
 
     /// GET `url` and return the response body as text. Auto-retries once on
-    /// transient failures (5xx server errors, network errors). Permanent
-    /// failures (4xx, parse errors) are returned immediately so the caller
-    /// can surface the real reason instead of a downstream parse failure.
+    /// transient failures (5xx server errors, 429 rate limits, network errors).
+    /// Permanent failures (other 4xx, parse errors) are returned immediately so
+    /// the caller can surface the real reason instead of a downstream parse failure.
     fn get_json_body(&mut self, url: &str, op: &str) -> Result<String> {
         match self.attempt_get(url, op) {
             Ok(body) => Ok(body),
@@ -898,8 +893,9 @@ impl MbClient {
                 .and_then(|v| v["error"].as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| truncate_for_log(&body, 200));
             let msg = format!("HTTP {}: {}", status, detail);
-            // 5xx server errors (incl. 503 "busy") are transient; 4xx are not.
-            if status.is_server_error() {
+            // 5xx server errors (incl. 503 "busy") and 429 Too Many Requests
+            // are transient; other 4xx are permanent.
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Err(AttemptError::Retryable(msg));
             } else {
                 return Err(AttemptError::Permanent(msg));
@@ -992,6 +988,18 @@ struct MbLabel {
     name: Option<String>,
 }
 
+fn parse_year_str(d: &str) -> Option<i32> {
+    let trimmed = d.trim();
+    if trimmed.len() < 4 {
+        return None;
+    }
+    trimmed.get(..4)?.parse::<i32>().ok()
+}
+
+fn parse_year_opt(d: Option<&str>) -> Option<i32> {
+    d.and_then(parse_year_str)
+}
+
 fn parse_search_release(r: MbSearchRelease) -> MbRelease {
     let artist = r
         .artist_credit
@@ -1007,7 +1015,8 @@ fn parse_search_release(r: MbSearchRelease) -> MbRelease {
         .and_then(|l| l.label.as_ref())
         .and_then(|l| l.name.clone());
 
-    // Year fallback chain (search responses have inconsistent date coverage):
+    // Year fallback chain (search responses have inconsistent date coverage
+    // and frequently return `"date": ""` even when fallback dates are present):
     //   1. `date` on the release itself
     //   2. `release-group.first-release-date` (rarely in search responses)
     //   3. earliest `release-events[].date` (sometimes missing here too)
@@ -1016,18 +1025,16 @@ fn parse_search_release(r: MbSearchRelease) -> MbRelease {
     let rg_first = r
         .release_group
         .as_ref()
-        .and_then(|rg| rg.first_release_date.as_deref());
-    let earliest_event = r
-        .release_events
-        .as_ref()
-        .and_then(|events| events.iter().filter_map(|e| e.date.as_deref()).min());
-    let year = r
-        .date
-        .as_deref()
+        .and_then(|rg| parse_year_opt(rg.first_release_date.as_deref()));
+    let earliest_event = r.release_events.as_ref().and_then(|events| {
+        events
+            .iter()
+            .filter_map(|e| parse_year_opt(e.date.as_deref()))
+            .min()
+    });
+    let year = parse_year_opt(r.date.as_deref())
         .or(rg_first)
-        .or(earliest_event)
-        .and_then(|d| d.get(..4))
-        .and_then(|y| y.parse::<i32>().ok());
+        .or(earliest_event);
 
     let release_group_id = r.release_group.as_ref().and_then(|rg| rg.id.clone());
 
@@ -1083,26 +1090,24 @@ fn parse_full_release(v: &serde_json::Value) -> ParsedFullRelease {
         .map(|s| s.to_string());
 
     // Same year fallback chain as parse_search_release — direct release
-    // lookups populate more fields than search but can still be missing
-    // the top-level date (e.g. digital-only releases), so check
-    // release-group and release-events as well.
-    let earliest_event_date = v["release-events"]
-        .as_array()
-        .and_then(|events| events.iter().filter_map(|e| e["date"].as_str()).min());
-    let year = v["date"]
-        .as_str()
-        .or_else(|| v["release-group"]["first-release-date"].as_str())
-        .or(earliest_event_date)
-        .and_then(|d| d.get(..4))
-        .and_then(|y| y.parse::<i32>().ok());
+    // lookups populate more fields than search but can still carry an empty
+    // top-level date (e.g. digital-only releases), so check release-group
+    // and release-events as well.
+    let rg_first = parse_year_opt(v["release-group"]["first-release-date"].as_str());
+    let earliest_event = v["release-events"].as_array().and_then(|events| {
+        events
+            .iter()
+            .filter_map(|e| parse_year_opt(e["date"].as_str()))
+            .min()
+    });
+    let year = parse_year_opt(v["date"].as_str())
+        .or(rg_first)
+        .or(earliest_event);
 
     let release_group_id = v["release-group"]["id"].as_str().map(|s| s.to_string());
     // Direct lookups embed the full release-group object, including
     // `first-release-date` — that doubles as the originality signal.
-    let group_min_year = v["release-group"]["first-release-date"]
-        .as_str()
-        .and_then(|d| d.get(..4))
-        .and_then(|y| y.parse::<i32>().ok());
+    let group_min_year = rg_first;
 
     let country = v["country"].as_str().map(|s| s.to_string());
     let status = v["status"].as_str().map(|s| s.to_string());
@@ -1444,7 +1449,11 @@ mod tests {
         assert_eq!(releases[0].group_min_year, Some(1976));
         assert_eq!(releases[0].group_release_count, Some(3));
         assert_eq!(releases[1].group_min_year, Some(1976));
-        assert_eq!(releases[2].group_min_year, Some(1976), "undated sibling inherits");
+        assert_eq!(
+            releases[2].group_min_year,
+            Some(1976),
+            "undated sibling inherits"
+        );
         assert_eq!(releases[3].group_min_year, Some(1999));
         assert_eq!(releases[3].group_release_count, Some(1));
         assert_eq!(
@@ -1465,5 +1474,52 @@ mod tests {
         let parsed = parse_full_release(&raw).release;
         assert_eq!(parsed.year, Some(1976));
         assert_eq!(parsed.group_min_year, Some(1976));
+    }
+
+    #[test]
+    fn parse_search_release_empty_date_falls_back_to_release_group_and_events() {
+        let raw_rg = json!({
+            "id": "rel-rg",
+            "title": "Album A",
+            "date": "",
+            "release-group": { "id": "rg-1", "first-release-date": "1998-05-01" },
+            "release-events": [{ "date": "2001-01-01" }]
+        });
+        let r: MbSearchRelease = serde_json::from_value(raw_rg).unwrap();
+        let parsed = parse_search_release(r);
+        assert_eq!(
+            parsed.year,
+            Some(1998),
+            "empty top-level date must fall back to release-group.first-release-date"
+        );
+
+        let raw_ev = json!({
+            "id": "rel-ev",
+            "title": "Album B",
+            "date": "",
+            "release-group": { "id": "rg-2", "first-release-date": "" },
+            "release-events": [{ "date": "2010-03-04" }, { "date": "2007-11-01" }]
+        });
+        let r2: MbSearchRelease = serde_json::from_value(raw_ev).unwrap();
+        let parsed2 = parse_search_release(r2);
+        assert_eq!(
+            parsed2.year,
+            Some(2007),
+            "empty date & rg date must fall back to earliest release-event"
+        );
+    }
+
+    #[test]
+    fn parse_full_release_empty_date_falls_back_to_release_group() {
+        let raw = json!({
+            "id": "rel-empty-date",
+            "title": "Album",
+            "date": "",
+            "release-group": { "id": "rg-9", "first-release-date": "1984-06-15" },
+            "media": []
+        });
+        let parsed = parse_full_release(&raw).release;
+        assert_eq!(parsed.year, Some(1984));
+        assert_eq!(parsed.group_min_year, Some(1984));
     }
 }

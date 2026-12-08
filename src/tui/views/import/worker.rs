@@ -1,11 +1,10 @@
 //! Background import worker. Runs on its own thread with its own DB
 //! connection so we don't block the TUI's main-thread `Connection`.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use lofty::tag::ItemKey;
 
-use crate::config::settings::NameScriptPreference;
 use crate::core::collection_order::{self, CollectionOrderItem};
 use crate::core::importer::detect_sibling_cover;
 use crate::core::tagger::{self, TagChanges, TagData, TagValue};
@@ -15,20 +14,32 @@ use crate::external::musicbrainz::{MbClient, MbRelease, MbTrack};
 
 use super::{GroupAction, ImportGroup, ImportMessage};
 
-pub(super) fn run_import_worker(
-    groups_to_import: Vec<ImportGroup>,
-    // Parallel to `groups_to_import`: `plans[gi][ti]` is the per-track
-    // decision from the duplicate-resolution step. Empty inner vecs (or an
-    // empty outer vec) mean "no plans — insert everything normally".
-    plans: Vec<Vec<super::dup_detect::BatchTrackPlan>>,
-    user_skipped: u32,
-    rate_limit_ms: u64,
-    name_script: NameScriptPreference,
-    write_tags: bool,
-    db_path: std::path::PathBuf,
-    music_dir: std::path::PathBuf,
-    tx: mpsc::Sender<ImportMessage>,
-) {
+pub(super) struct ImportWorkerArgs {
+    pub groups_to_import: Vec<ImportGroup>,
+    /// Parallel to `groups_to_import`: `plans[gi][ti]` is the per-track
+    /// decision from the duplicate-resolution step. Empty inner vecs (or an
+    /// empty outer vec) mean "no plans — insert everything normally".
+    pub plans: Vec<Vec<super::dup_detect::BatchTrackPlan>>,
+    pub user_skipped: u32,
+    pub mb_client: Arc<Mutex<MbClient>>,
+    pub write_tags: bool,
+    pub db_path: std::path::PathBuf,
+    pub music_dir: std::path::PathBuf,
+    pub tx: mpsc::Sender<ImportMessage>,
+}
+
+pub(super) fn run_import_worker(args: ImportWorkerArgs) {
+    let ImportWorkerArgs {
+        groups_to_import,
+        plans,
+        user_skipped,
+        mb_client,
+        write_tags,
+        db_path,
+        music_dir,
+        tx,
+    } = args;
+
     let conn = match crate::db::open_database(&db_path, &music_dir) {
         Ok(c) => c,
         Err(e) => {
@@ -62,10 +73,6 @@ pub(super) fn run_import_worker(
     let mut orphaned = 0u32;
     let mut mb_metadata_skipped = 0u32;
 
-    // Fetch full release data for MB-matched groups (search results don't
-    // include track listings — we need them for per-track metadata).
-    let mut mb_client = MbClient::new(rate_limit_ms, name_script);
-
     {
         let _ = tx.send(ImportMessage::Progress(done, total_tracks));
         for (gi, group) in groups_to_import.iter().enumerate() {
@@ -88,9 +95,10 @@ pub(super) fn run_import_worker(
             };
 
             // If MB match, use the full release already fetched by the wizard
-            // when available. Otherwise fetch once here. If that fetch fails,
-            // import the group as-is and do not apply destructive replacement
-            // plans that were computed from MB identity.
+            // when available. Otherwise fetch once via the shared MbClient so
+            // rate limiting and artist-alias caches stay unified. If that fetch
+            // fails, import the group as-is and do not apply destructive
+            // replacement plans that were computed from MB identity.
             let mut mb_fetch_failed = false;
             let mb_full = if group.action == GroupAction::AcceptMb {
                 group
@@ -100,7 +108,13 @@ pub(super) fn run_import_worker(
                         if !c.release.tracks.is_empty() {
                             Some(c.release.clone())
                         } else {
-                            match mb_client.fetch_release(&c.release.id) {
+                            let fetch_res = match mb_client.lock() {
+                                Ok(mut client) => client.fetch_release(&c.release.id),
+                                Err(e) => Err(crate::error::KyokuError::External(format!(
+                                    "MB client lock poisoned: {e}"
+                                ))),
+                            };
+                            match fetch_res {
                                 Ok(full) => Some(full),
                                 Err(e) => {
                                     tracing::warn!(
@@ -122,17 +136,31 @@ pub(super) fn run_import_worker(
             }
 
             // For MB-matched groups, all tracks share one album (the MB release).
-            // Precompute it once.
+            // Match by MBID first so locally renamed releases don't split into
+            // duplicate album rows.
             let mb_album_id = if loose {
                 None
             } else if let Some(mb) = &mb_full {
-                queries::get_or_create_album(
+                let mb_track_total = if mb.track_count > 0 {
+                    mb.track_count
+                } else if !mb.tracks.is_empty() {
+                    mb.tracks.len() as u32
+                } else {
+                    group.tracks.len() as u32
+                };
+                let mb_disc_total = mb
+                    .medium_count
+                    .max(mb.tracks.iter().map(|t| t.disc).max().unwrap_or(1))
+                    .max(1);
+                queries::get_or_create_album_by_mbid(
                     conn,
+                    &mb.id,
                     &mb.title,
                     Some(&mb.artist),
                     mb.year,
                     None,
-                    group.tracks.len() as u32,
+                    mb_track_total,
+                    Some(mb_disc_total),
                 )
                 .ok()
                 .map(|(id, _)| id)
@@ -147,8 +175,15 @@ pub(super) fn run_import_worker(
                 stamp_sibling_cover(conn, &music_dir, aid, group);
             }
 
-            // Update MB album with MB metadata
+            // Update MB album with MB metadata (including track_total and disc_total)
             if let (Some(aid), Some(mb)) = (mb_album_id, &mb_full) {
+                let mb_track_total = (mb.track_count > 0)
+                    .then_some(mb.track_count)
+                    .or_else(|| (!mb.tracks.is_empty()).then_some(mb.tracks.len() as u32));
+                let mb_disc_total = mb
+                    .medium_count
+                    .max(mb.tracks.iter().map(|t| t.disc).max().unwrap_or(1))
+                    .max(1);
                 match queries::update_album_mb(
                     conn,
                     aid,
@@ -157,6 +192,8 @@ pub(super) fn run_import_worker(
                     &mb.title,
                     mb.year,
                     mb.label.as_deref(),
+                    mb_track_total,
+                    Some(mb_disc_total),
                 ) {
                     Ok(()) => {}
                     Err(e) => {
@@ -237,54 +274,6 @@ pub(super) fn run_import_worker(
                     continue;
                 }
 
-                // Apply a "replace" decision: delete the existing row
-                // (its file stays on disk) and log the path as an orphan
-                // for the next organize pass to clean up.
-                if !mb_fetch_failed
-                    && let Some(p) = plan
-                    && let Some(repl) = p.replace_existing.as_ref()
-                {
-                    if let Err(e) = queries::delete_track(conn, repl.id) {
-                        tracing::warn!("dup replace: delete_track({}) failed: {}", repl.id, e);
-                    } else {
-                        dup_replaced += 1;
-                    }
-                    if let Err(e) = queries::insert_orphan(
-                        conn,
-                        &music_dir,
-                        &repl.file_path,
-                        Some(&repl.title),
-                        repl.artist.as_deref(),
-                        repl.album_title.as_deref(),
-                        "replaced by duplicate during import",
-                    ) {
-                        tracing::warn!(
-                            "dup replace: insert_orphan({}) failed: {}",
-                            repl.file_path,
-                            e
-                        );
-                    } else {
-                        orphaned += 1;
-                    }
-                }
-
-                match queries::track_exists_by_path(conn, &music_dir, &path_str) {
-                    Ok(true) => {
-                        skipped += 1;
-                        done += 1;
-                        let _ = tx.send(ImportMessage::Progress(done, total_tracks));
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!("track_exists_by_path({path_str}) failed: {e}");
-                        errors += 1;
-                        done += 1;
-                        let _ = tx.send(ImportMessage::Progress(done, total_tracks));
-                        continue;
-                    }
-                }
-
                 // Per-track album resolution:
                 // - Loose: no album
                 // - MB-matched: use the precomputed MB album (one per group)
@@ -303,58 +292,161 @@ pub(super) fn run_import_worker(
                     .map(|m| m.len() as i64)
                     .ok();
 
-                match queries::insert_track(conn, &music_dir, track, album_id, file_size) {
-                    Ok(track_id) => {
+                let mb_track = mb_full.as_ref().and_then(|mb| {
+                    mb_pairing
+                        .get(i)
+                        .and_then(|o| *o)
+                        .and_then(|idx| mb.tracks.get(idx))
+                });
+
+                // Wrap dup-replace (delete_track + insert_orphan), existence check,
+                // insert_track, and MB track metadata update in one transaction so a
+                // failed insert never leaves the old track deleted or orphaned.
+                enum TrackStepOutcome {
+                    Imported {
+                        track_id: i64,
+                        replaced: bool,
+                        orphaned: bool,
+                    },
+                    SkippedDuplicatePath,
+                    Failed,
+                }
+
+                let step_outcome = (|| -> TrackStepOutcome {
+                    let tx = match conn.unchecked_transaction() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::warn!("import tx start failed for {path_str}: {e}");
+                            return TrackStepOutcome::Failed;
+                        }
+                    };
+
+                    let mut replaced = false;
+                    let mut did_orphan = false;
+                    if !mb_fetch_failed
+                        && let Some(p) = plan
+                        && let Some(repl) = p.replace_existing.as_ref()
+                    {
+                        if let Err(e) = queries::delete_track(&tx, repl.id) {
+                            tracing::warn!("dup replace: delete_track({}) failed: {}", repl.id, e);
+                            return TrackStepOutcome::Failed;
+                        }
+                        replaced = true;
+                        // Only log an orphan row once delete_track succeeded, so we
+                        // never queue a live track's file for deletion on organize.
+                        if let Err(e) = queries::insert_orphan(
+                            &tx,
+                            &music_dir,
+                            &repl.file_path,
+                            Some(&repl.title),
+                            repl.artist.as_deref(),
+                            repl.album_title.as_deref(),
+                            "replaced by duplicate during import",
+                        ) {
+                            tracing::warn!(
+                                "dup replace: insert_orphan({}) failed: {}",
+                                repl.file_path,
+                                e
+                            );
+                            return TrackStepOutcome::Failed;
+                        }
+                        did_orphan = true;
+                    }
+
+                    match queries::track_exists_by_path(&tx, &music_dir, &path_str) {
+                        Ok(true) => {
+                            // Dropping `tx` rolls back any replace above if the
+                            // incoming path was already present in the library.
+                            return TrackStepOutcome::SkippedDuplicatePath;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!("track_exists_by_path({path_str}) failed: {e}");
+                            return TrackStepOutcome::Failed;
+                        }
+                    }
+
+                    let track_id =
+                        match queries::insert_track(&tx, &music_dir, track, album_id, file_size) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                tracing::warn!("insert_track({path_str}) failed: {e}");
+                                return TrackStepOutcome::Failed;
+                            }
+                        };
+
+                    if let Some(mb) = &mb_full {
+                        if let Some(mbt) = mb_track {
+                            if let Err(e) = queries::update_track_mb(
+                                &tx,
+                                track_id,
+                                &mbt.recording_id,
+                                mbt.artist.as_deref().unwrap_or(&mb.artist),
+                                &mbt.title,
+                                (mbt.position > 0).then_some(mbt.position),
+                                mbt.disc.max(1),
+                                "matched",
+                            ) {
+                                tracing::warn!("update_track_mb({track_id}) failed: {e}");
+                                return TrackStepOutcome::Failed;
+                            }
+                        } else if let Err(e) =
+                            queries::set_track_tag_status(&tx, track_id, "matched")
+                        {
+                            tracing::warn!("set_track_tag_status({track_id}) failed: {e}");
+                            return TrackStepOutcome::Failed;
+                        }
+                    }
+
+                    if let Err(e) = tx.commit() {
+                        tracing::warn!("import tx commit failed for {path_str}: {e}");
+                        return TrackStepOutcome::Failed;
+                    }
+
+                    TrackStepOutcome::Imported {
+                        track_id,
+                        replaced,
+                        orphaned: did_orphan,
+                    }
+                })();
+
+                match step_outcome {
+                    TrackStepOutcome::Imported {
+                        track_id,
+                        replaced,
+                        orphaned: did_orphan,
+                    } => {
                         imported += 1;
+                        if replaced {
+                            dup_replaced += 1;
+                        }
+                        if did_orphan {
+                            orphaned += 1;
+                        }
 
-                        // Apply per-track MB data (title, artist, recording MBID)
-                        if let Some(mb) = &mb_full {
-                            let mb_track = mb_pairing
-                                .get(i)
-                                .and_then(|o| *o)
-                                .and_then(|idx| mb.tracks.get(idx));
-                            if let Some(mbt) = mb_track {
-                                if let Err(e) = queries::update_track_mb(
-                                    conn,
-                                    track_id,
-                                    &mbt.recording_id,
-                                    mbt.artist.as_deref().unwrap_or(&mb.artist),
-                                    &mbt.title,
-                                    "matched",
-                                ) {
-                                    tracing::warn!("update_track_mb({track_id}) failed: {e}");
-                                    errors += 1;
-                                }
-
-                                // Mirror the MB match to the file's tags. DB is
-                                // now authoritative either way, but beets-style
-                                // behaviour is to keep the file in sync so the
-                                // library is portable to other tools.
-                                if write_tags {
-                                    let changes = build_mb_tag_changes(mb, mbt);
-                                    if let Err(e) = tagger::write_tags(&track.file_path, &changes) {
-                                        tracing::warn!(
-                                            "tag write failed for {}: {}",
-                                            track.file_path.display(),
-                                            e
-                                        );
-                                    }
-                                }
-                            } else {
-                                // No positional match — still mark as matched at album level.
-                                if let Err(e) =
-                                    queries::set_track_tag_status(conn, track_id, "matched")
-                                {
-                                    tracing::warn!("set_track_tag_status({track_id}) failed: {e}");
-                                    errors += 1;
-                                }
+                        // Mirror the MB match to the file's tags outside the DB
+                        // transaction so disk I/O never holds a SQLite write lock.
+                        if write_tags && let (Some(mb), Some(mbt)) = (&mb_full, mb_track) {
+                            let changes = build_mb_tag_changes(mb, mbt);
+                            if let Err(e) = tagger::write_tags(&track.file_path, &changes) {
+                                tracing::warn!(
+                                    "tag write failed for {}: {}",
+                                    track.file_path.display(),
+                                    e
+                                );
                             }
                         }
 
                         inserted_track_ids[i] = Some(track_id);
                     }
-                    Err(_) => errors += 1,
+                    TrackStepOutcome::SkippedDuplicatePath => {
+                        skipped += 1;
+                    }
+                    TrackStepOutcome::Failed => {
+                        errors += 1;
+                    }
                 }
+
                 done += 1;
                 let _ = tx.send(ImportMessage::Progress(done, total_tracks));
             }

@@ -138,20 +138,21 @@ fn stats_from(plan: &OrganizePlan, dangling_orphans: usize, absorbed_orphans: us
 /// Insert both the literal and canonicalized form of `p` into `set`.
 /// Canonicalization catches macOS NFC/NFD and symlink variants when the
 /// file exists; if it doesn't, the literal form still participates.
+/// On Windows, `set_insert` also records the case-folded spelling.
 fn insert_path_forms(p: &Path, set: &mut HashSet<String>) {
-    set.insert(p.display().to_string());
+    crate::core::organizer::set_insert(set, p.display().to_string());
     if let Ok(canon) = std::fs::canonicalize(p) {
-        set.insert(canon.display().to_string());
+        crate::core::organizer::set_insert(set, canon.display().to_string());
     }
 }
 
 /// True when any form of `p` (literal or canonical) is present in `set`.
 fn path_in_set(p: &Path, set: &HashSet<String>) -> bool {
-    if set.contains(&p.display().to_string()) {
+    if crate::core::organizer::set_has(set, &p.display().to_string()) {
         return true;
     }
     if let Ok(canon) = std::fs::canonicalize(p)
-        && set.contains(&canon.display().to_string())
+        && crate::core::organizer::set_has(set, &canon.display().to_string())
     {
         return true;
     }
@@ -183,7 +184,9 @@ fn overlap_sets(plan: &OrganizePlan) -> (HashSet<String>, HashSet<String>) {
 }
 
 fn dir_of(p: &Path) -> String {
-    p.parent().map(|d| d.display().to_string()).unwrap_or_default()
+    p.parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default()
 }
 
 fn name_of(p: &Path) -> String {
@@ -422,11 +425,10 @@ mod tests {
     #[test]
     fn details_all_orphans_dangling_when_no_move_overlaps() {
         let mut plan = empty_plan();
-        plan.moves.push(move_entry(
-            "/inbox/a.mp3",
-            "/music/Artist/Album/new.mp3",
-        ));
-        plan.file_orphans.push(orphan_entry(1, "/music/other/leftover.mp3"));
+        plan.moves
+            .push(move_entry("/inbox/a.mp3", "/music/Artist/Album/new.mp3"));
+        plan.file_orphans
+            .push(orphan_entry(1, "/music/other/leftover.mp3"));
 
         let preview = build_details(&plan);
 
@@ -444,7 +446,8 @@ mod tests {
         let overlap = "/music/Artist/Album/01.mp3";
         plan.moves.push(move_entry("/inbox/01.mp3", overlap));
         plan.file_orphans.push(orphan_entry(1, overlap));
-        plan.file_orphans.push(orphan_entry(2, "/music/dangler.mp3"));
+        plan.file_orphans
+            .push(orphan_entry(2, "/music/dangler.mp3"));
 
         let details = build_details(&plan);
         let summary = build_summary(&plan);

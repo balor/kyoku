@@ -14,28 +14,33 @@ pub struct PopupLayout {
     pub close: Rect,
 }
 
+/// Configuration for a centered popup overlay.
+pub struct PopupSpec<'a> {
+    pub title: &'a str,
+    pub width_pct: u16,
+    pub height: u16,
+    pub closable: bool,
+}
+
 /// Render a centered popup overlay with a title and content.
 ///
-/// When `closable` is set, a `[x]` button is drawn on the top border and its
+/// When `spec.closable` is set, a `[x]` button is drawn on the top border and its
 /// rect returned so mouse clicks can be routed as Esc. Pass `false` for
 /// transient or not-yet-mouse-aware popups so they don't show a dead button.
 pub fn render_popup(
     frame: &mut Frame,
     area: Rect,
     theme: &Theme,
-    title: &str,
     content: &[Line<'_>],
-    width_pct: u16,
-    height: u16,
-    closable: bool,
+    spec: PopupSpec<'_>,
 ) -> PopupLayout {
-    let popup_area = centered_rect(width_pct, height, area);
+    let popup_area = centered_rect(spec.width_pct, spec.height, area);
 
     frame.render_widget(Clear, popup_area);
 
     let block = Block::default()
         .title(Span::styled(
-            format!(" {} ", title),
+            format!(" {} ", spec.title),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -50,7 +55,7 @@ pub fn render_popup(
     let p = Paragraph::new(content.to_vec()).style(Style::default().fg(theme.fg));
     frame.render_widget(p, inner);
 
-    let close = if closable && popup_area.width >= 8 {
+    let close = if spec.closable && popup_area.width >= 8 {
         let rect = Rect::new(popup_area.right().saturating_sub(5), popup_area.y, 4, 1);
         let button = Paragraph::new(Span::styled(
             " [x]",
@@ -103,7 +108,18 @@ mod tests {
         let mut layout_close = Rect::default();
         terminal
             .draw(|frame| {
-                let layout = render_popup(frame, frame.area(), theme, "T", &[], 50, 10, true);
+                let layout = render_popup(
+                    frame,
+                    frame.area(),
+                    theme,
+                    &[],
+                    PopupSpec {
+                        title: "T",
+                        width_pct: 50,
+                        height: 10,
+                        closable: true,
+                    },
+                );
                 layout_close = layout.close;
             })
             .unwrap();
@@ -119,7 +135,18 @@ mod tests {
         let mut layout_close = Rect::new(1, 1, 1, 1);
         terminal
             .draw(|frame| {
-                let layout = render_popup(frame, frame.area(), theme, "T", &[], 50, 10, false);
+                let layout = render_popup(
+                    frame,
+                    frame.area(),
+                    theme,
+                    &[],
+                    PopupSpec {
+                        title: "T",
+                        width_pct: 50,
+                        height: 10,
+                        closable: false,
+                    },
+                );
                 layout_close = layout.close;
             })
             .unwrap();

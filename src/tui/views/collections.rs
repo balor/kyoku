@@ -101,18 +101,19 @@ impl Default for CollectionsView {
 
 impl CollectionsView {
     pub fn load(&mut self, conn: &Connection, search: Option<&str>) -> Result<()> {
+        let prev_id = self.collections.get(self.selected).map(|c| c.id);
         self.selection.clear();
         self.mode = InputMode::Normal;
-        self.collections = if let Some(q) = search {
-            if !q.is_empty() {
-                queries::search_collections(conn, q)?
-            } else {
-                queries::list_collections(conn)?
-            }
+        self.collections = if let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) {
+            queries::search_collections(conn, q, self.sort, self.sort_ascending)?
         } else {
             queries::list_collections_sorted(conn, self.sort, self.sort_ascending)?
         };
-        if self.collections.is_empty() {
+        if let Some(id) = prev_id
+            && let Some(pos) = self.collections.iter().position(|c| c.id == id)
+        {
+            self.selected = pos;
+        } else if self.collections.is_empty() {
             self.selected = 0;
         } else if self.selected >= self.collections.len() {
             self.selected = self.collections.len() - 1;
@@ -155,18 +156,14 @@ impl CollectionsView {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
     }
 
-    /// Select the list row at terminal row `y`. Returns true when a data row
-    /// was hit (false for border/header/out-of-range clicks).
-    pub fn select_at_y(&mut self, y: u16) -> bool {
+    /// Select the list row at terminal cell `(x, y)`. Returns true when a data
+    /// row was hit (false for border/header/out-of-range clicks).
+    pub fn select_at(&mut self, x: u16, y: u16) -> bool {
         // Rows render below the table's top border and header row.
         let header_rows = 2;
         let count = self.collections.len();
-        match crate::tui::mouse::row_at_y(
-            self.table_area,
-            header_rows,
-            self.list_scroll_offset,
-            y,
-        ) {
+        match crate::tui::mouse::row_at(self.table_area, header_rows, self.list_scroll_offset, x, y)
+        {
             Some(row) if row < count => {
                 self.selected = row;
                 true
@@ -571,97 +568,97 @@ impl CollectionsView {
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(theme.bg));
             frame.render_widget(msg, centered);
-            return;
-        }
-
-        // Inner area below the top border holds the header + rows.
-        // visible_height = inner.height - 1 (header).
-        let inner_height = area.height.saturating_sub(1) as usize; // -1 for top border
-        let visible_height = inner_height.saturating_sub(1);
-        self.list_scroll_offset = crate::tui::views::library::compute_scroll_offset(
-            self.selected,
-            self.list_scroll_offset,
-            visible_height,
-        );
-        let scroll = self.list_scroll_offset;
-
-        let mut rows = Vec::new();
-        for i in scroll..self.collections.len().min(scroll + visible_height) {
-            let coll = &self.collections[i];
-            let is_selected = i == self.selected;
-            let duration = format_duration_ms(coll.total_duration_ms);
-
-            let gutter_span = if self.selection.contains(coll.id) {
-                Span::styled("▎", Style::default().fg(theme.accent))
-            } else {
-                Span::raw(" ")
-            };
-            let row = Row::new(vec![
-                Cell::from(gutter_span),
-                Cell::from(coll.name.clone()),
-                track_table::count_cell(coll.track_count),
-                track_table::duration_cell(duration),
-            ]);
-
-            rows.push(row.style(track_table::row_style(theme, i, is_selected)));
-        }
-
-        // Mark the active sort column directly in its header, matching the
-        // library view: ▲ = ascending, ▼ = descending.
-        let arrow = if self.sort_ascending { "▲" } else { "▼" };
-        let header_cell = |label: &str, sort_for: CollectionSort, right_width: Option<usize>| {
-            let active = sort_for == self.sort;
-            let text = if active {
-                format!("{} {}", label, arrow)
-            } else {
-                label.to_string()
-            };
-            let text = match right_width {
-                Some(w) => format!("{:>width$}", text, width = w),
-                None => text,
-            };
-            let style = if active {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(theme.accent)
-            };
-            Cell::from(Span::styled(text, style))
-        };
-        let header = Row::new(vec![
-            Cell::from(" "),
-            header_cell("Collection", CollectionSort::Name, None),
-            // Widths mirror the right-aligned data cells (COUNT_WIDTH / DURATION_WIDTH).
-            header_cell("Tracks", CollectionSort::TrackCount, Some(8)),
-            header_cell("Duration", CollectionSort::Duration, Some(10)),
-        ])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-
-        let table = Table::new(rows, track_table::collection_list_widths())
-            .header(header)
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(theme.border)),
+        } else {
+            // Inner area below the top border holds the header + rows.
+            // visible_height = inner.height - 1 (header).
+            let inner_height = area.height.saturating_sub(1) as usize; // -1 for top border
+            let visible_height = inner_height.saturating_sub(1);
+            self.list_scroll_offset = crate::tui::views::library::compute_scroll_offset(
+                self.selected,
+                self.list_scroll_offset,
+                visible_height,
             );
+            let scroll = self.list_scroll_offset;
 
-        frame.render_widget(table, area);
+            let mut rows = Vec::new();
+            for i in scroll..self.collections.len().min(scroll + visible_height) {
+                let coll = &self.collections[i];
+                let is_selected = i == self.selected;
+                let duration = format_duration_ms(coll.total_duration_ms);
 
-        // Record sortable header rects for mouse clicks. Mirrors the Table
-        // widget's own layout (same width constraints, default flex, 1-column
-        // spacing) applied to the header row below the table's top border.
-        let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
-        let cols = Layout::horizontal(track_table::collection_list_widths())
-            .spacing(1)
-            .split(header_row);
-        for (idx, sort) in [
-            (1, CollectionSort::Name),
-            (2, CollectionSort::TrackCount),
-            (3, CollectionSort::Duration),
-        ] {
-            if let Some(rect) = cols.get(idx) {
-                self.header_sorts.push((*rect, sort));
+                let gutter_span = if self.selection.contains(coll.id) {
+                    Span::styled("▎", Style::default().fg(theme.accent))
+                } else {
+                    Span::raw(" ")
+                };
+                let row = Row::new(vec![
+                    Cell::from(gutter_span),
+                    Cell::from(coll.name.clone()),
+                    track_table::count_cell(coll.track_count),
+                    track_table::duration_cell(duration),
+                ]);
+
+                rows.push(row.style(track_table::row_style(theme, i, is_selected)));
+            }
+
+            // Mark the active sort column directly in its header, matching the
+            // library view: ▲ = ascending, ▼ = descending.
+            let arrow = if self.sort_ascending { "▲" } else { "▼" };
+            let header_cell =
+                |label: &str, sort_for: CollectionSort, right_width: Option<usize>| {
+                    let active = sort_for == self.sort;
+                    let text = if active {
+                        format!("{} {}", label, arrow)
+                    } else {
+                        label.to_string()
+                    };
+                    let text = match right_width {
+                        Some(w) => format!("{:>width$}", text, width = w),
+                        None => text,
+                    };
+                    let style = if active {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    } else {
+                        Style::default().fg(theme.accent)
+                    };
+                    Cell::from(Span::styled(text, style))
+                };
+            let header = Row::new(vec![
+                Cell::from(" "),
+                header_cell("Collection", CollectionSort::Name, None),
+                // Widths mirror the right-aligned data cells (COUNT_WIDTH / DURATION_WIDTH).
+                header_cell("Tracks", CollectionSort::TrackCount, Some(8)),
+                header_cell("Duration", CollectionSort::Duration, Some(10)),
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD));
+
+            let table = Table::new(rows, track_table::collection_list_widths())
+                .header(header)
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(theme.border)),
+                );
+
+            frame.render_widget(table, area);
+
+            // Record sortable header rects for mouse clicks. Mirrors the Table
+            // widget's own layout (same width constraints, default flex, 1-column
+            // spacing) applied to the header row below the table's top border.
+            let header_row = Rect::new(area.x, area.y + 1, area.width, 1);
+            let cols = Layout::horizontal(track_table::collection_list_widths())
+                .spacing(1)
+                .split(header_row);
+            for (idx, sort) in [
+                (1, CollectionSort::Name),
+                (2, CollectionSort::TrackCount),
+                (3, CollectionSort::Duration),
+            ] {
+                if let Some(rect) = cols.get(idx) {
+                    self.header_sorts.push((*rect, sort));
+                }
             }
         }
 
@@ -670,8 +667,18 @@ impl CollectionsView {
             use crate::tui::widgets::popup;
             use ratatui::text::Line;
             let content = vec![Line::from("")];
-            let layout =
-                popup::render_popup(frame, area, theme, "New Collection", &content, 50, 5, true);
+            let layout = popup::render_popup(
+                frame,
+                area,
+                theme,
+                &content,
+                popup::PopupSpec {
+                    title: "New Collection",
+                    width_pct: 50,
+                    height: 5,
+                    closable: true,
+                },
+            );
             input.render(frame, layout.inner, theme);
             self.modal_close = layout.close;
         }
@@ -681,8 +688,18 @@ impl CollectionsView {
             use crate::tui::widgets::popup;
             use ratatui::text::Line;
             let content = vec![Line::from("")];
-            let layout =
-                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5, true);
+            let layout = popup::render_popup(
+                frame,
+                area,
+                theme,
+                &content,
+                popup::PopupSpec {
+                    title: "Rename Collection",
+                    width_pct: 50,
+                    height: 5,
+                    closable: true,
+                },
+            );
             input.render(frame, layout.inner, theme);
             self.modal_close = layout.close;
         }
@@ -697,9 +714,9 @@ impl CollectionsView {
 
         // Organize popup
         if let Some(plan) = &self.organize_plan {
-            use crate::tui::widgets::organize_popup::{self, OrganizeView};
-            let nothing = plan.moves.is_empty() && plan.copies.is_empty();
-            let (view, title, hint, width) = if self.organize_details {
+            use crate::tui::widgets::organize_popup::{self, OrganizePopupOptions, OrganizeView};
+            let nothing = plan.is_empty();
+            let (view, title, hint, width_pct) = if self.organize_details {
                 (
                     OrganizeView::Details,
                     "Organize Library — Details",
@@ -722,10 +739,12 @@ impl CollectionsView {
                 theme,
                 plan,
                 &mut self.organize_scroll,
-                view,
-                title,
-                hint,
-                width,
+                OrganizePopupOptions {
+                    view,
+                    title,
+                    hint,
+                    width_pct,
+                },
             );
             self.organize_max_scroll = max_scroll;
             self.modal_close = close;
@@ -866,13 +885,13 @@ impl CollectionDetailView {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
     }
 
-    /// Select the track at terminal row `y`. Returns true when a data row
+    /// Select the track at terminal cell `(x, y)`. Returns true when a data row
     /// was hit (false for header/out-of-range clicks).
-    pub fn select_at_y(&mut self, y: u16) -> bool {
+    pub fn select_at(&mut self, x: u16, y: u16) -> bool {
         // Rows render below the table's single header row.
         let header_rows = 1;
         let count = self.filtered_indices().len();
-        match crate::tui::mouse::row_at_y(self.track_area, header_rows, self.scroll_offset, y) {
+        match crate::tui::mouse::row_at(self.track_area, header_rows, self.scroll_offset, x, y) {
             Some(row) if row < count => {
                 self.selected = row;
                 true
@@ -1435,8 +1454,18 @@ impl CollectionDetailView {
         if let Some(input) = &self.rename_input {
             use crate::tui::widgets::popup;
             let content = vec![Line::from("")];
-            let layout =
-                popup::render_popup(frame, area, theme, "Rename Collection", &content, 50, 5, true);
+            let layout = popup::render_popup(
+                frame,
+                area,
+                theme,
+                &content,
+                popup::PopupSpec {
+                    title: "Rename Collection",
+                    width_pct: 50,
+                    height: 5,
+                    closable: true,
+                },
+            );
             input.render(frame, layout.inner, theme);
             self.modal_close = layout.close;
         }
@@ -1453,14 +1482,14 @@ impl CollectionDetailView {
 
         // Organize preview popup
         if let Some(plan) = &self.organize_plan {
-            use crate::tui::widgets::organize_popup::{self, OrganizeView};
+            use crate::tui::widgets::organize_popup::{self, OrganizePopupOptions, OrganizeView};
             let coll_name = self
                 .collection
                 .as_ref()
                 .map(|c| c.name.as_str())
                 .unwrap_or("?");
-            let nothing = plan.moves.is_empty() && plan.copies.is_empty();
-            let (view, title, hint, width) = if self.organize_details {
+            let nothing = plan.is_empty();
+            let (view, title, hint, width_pct) = if self.organize_details {
                 (
                     OrganizeView::Details,
                     format!("Organize — {} — Details", coll_name),
@@ -1488,10 +1517,12 @@ impl CollectionDetailView {
                 theme,
                 plan,
                 &mut self.organize_scroll,
-                view,
-                &title,
-                hint,
-                width,
+                OrganizePopupOptions {
+                    view,
+                    title: &title,
+                    hint,
+                    width_pct,
+                },
             );
             self.organize_max_scroll = max_scroll;
             self.modal_close = close;

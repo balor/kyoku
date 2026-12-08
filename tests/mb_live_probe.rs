@@ -150,7 +150,11 @@ fn live_mb_probe_for_known_problem_folders() {
                 (r, score)
             })
             .collect();
-        scored.sort_by(|a, b| b.1.total.partial_cmp(&a.1.total).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.1.total
+                .partial_cmp(&a.1.total)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         scored.truncate(5);
 
         // Same as the wizard: pay the throttled year-lookup only for the
@@ -174,7 +178,9 @@ fn live_mb_probe_for_known_problem_folders() {
                 );
             }
             scored.sort_by(|a, b| {
-                b.1.total.partial_cmp(&a.1.total).unwrap_or(std::cmp::Ordering::Equal)
+                b.1.total
+                    .partial_cmp(&a.1.total)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
 
@@ -221,7 +227,9 @@ fn live_mb_probe_for_known_problem_folders() {
         }
 
         if let Some(want_year) = s.leader_year {
-            let year_ok = scored.first().is_some_and(|(r, _)| r.year == Some(want_year));
+            let year_ok = scored
+                .first()
+                .is_some_and(|(r, _)| r.year == Some(want_year));
             if !year_ok {
                 failures.push(format!(
                     "{}: leader year {:?}, expected {:?}",
@@ -249,11 +257,27 @@ fn live_mb_probe_for_known_problem_folders() {
 #[ignore = "hits the live MusicBrainz API; run manually"]
 fn live_mb_year_backfill_for_previously_yearless_releases() {
     let cases: &[(&str, &str, i32)] = &[
-        ("9081951b-8fa8-4e71-8b50-6dfe059c9b25", "Sticky Fingers", 1971),
-        ("87815df0-bb54-4ca2-a5e8-a21bf9d662eb", "A Trick of the Tail", 1976),
+        (
+            "9081951b-8fa8-4e71-8b50-6dfe059c9b25",
+            "Sticky Fingers",
+            1971,
+        ),
+        (
+            "87815df0-bb54-4ca2-a5e8-a21bf9d662eb",
+            "A Trick of the Tail",
+            1976,
+        ),
         ("75927c23-91ee-4b25-8b80-fbcf6521ac73", "Dire Straits", 1978),
-        ("61d644bb-8851-4d37-b85e-ad796cd31972", "Out of the Blue", 1977),
-        ("bacbd0b1-a596-43ee-ace4-1d19664fcd3c", "[Led Zeppelin IV]", 1971),
+        (
+            "61d644bb-8851-4d37-b85e-ad796cd31972",
+            "Out of the Blue",
+            1977,
+        ),
+        (
+            "bacbd0b1-a596-43ee-ace4-1d19664fcd3c",
+            "[Led Zeppelin IV]",
+            1971,
+        ),
     ];
 
     let mut client = MbClient::new(1100, NameScriptPreference::Native);

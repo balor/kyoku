@@ -250,7 +250,8 @@ pub fn import(
     let mut duplicate_track_ids: Vec<(i64, String)> = Vec::new();
 
     for file_path in &files {
-        let abs_path = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.clone());
+        let abs_path =
+            crate::core::paths::canonicalize_clean(file_path).unwrap_or_else(|_| file_path.clone());
         let path_str = abs_path.display().to_string();
 
         // Check for duplicates
@@ -371,6 +372,17 @@ pub fn import(
                     } else {
                         result.albums_existing += 1;
                     }
+                    let max_disc = indices
+                        .iter()
+                        .map(|&i| tracks[i].disc_number)
+                        .max()
+                        .unwrap_or(1);
+                    if max_disc > 1 {
+                        tx.execute(
+                            "UPDATE albums SET disc_total = MAX(COALESCE(disc_total, 1), ?1) WHERE id = ?2",
+                            rusqlite::params![max_disc, id],
+                        )?;
+                    }
                     // Sibling-cover detection: scan the album source dir for a
                     // cover file and record its path. Only stamps when a file
                     // is found; organizer will later move it alongside audio.
@@ -452,7 +464,7 @@ pub fn scan_inbox_with_report(
         let scan = scan_audio_files_with_report(dir);
         result.skipped_non_utf8 += scan.skipped_non_utf8;
         for file_path in scan.files {
-            let abs_path = std::fs::canonicalize(&file_path).unwrap_or(file_path);
+            let abs_path = crate::core::paths::canonicalize_clean(&file_path).unwrap_or(file_path);
             let path_str = abs_path.display().to_string();
             if known.contains(&path_str) {
                 continue;
@@ -503,9 +515,14 @@ pub fn parse_folder_hints(folder_name: &str) -> FolderHints {
     let mut s = folder_name.trim();
 
     // Strip trailing [bracket] groups: "[FLAC]", "[WEB]", "[2009 Remaster]".
-    // A bare-year bracket is captured as the year ("[2006]").
+    // A bare-year bracket is captured as the year ("[2006]"). Stop if the
+    // bracket is the entire remaining name (e.g. "[Led Zeppelin IV]").
     while let Some(open) = s.rfind('[') {
         if !s.ends_with(']') {
+            break;
+        }
+        let before = s[..open].trim_end();
+        if before.is_empty() {
             break;
         }
         let inside = s[open + 1..s.len() - 1].trim();
@@ -515,7 +532,7 @@ pub fn parse_folder_hints(folder_name: &str) -> FolderHints {
         if hints.year.is_none() {
             hints.year = parse_year(inside);
         }
-        s = s[..open].trim_end();
+        s = before;
     }
 
     // Leading year: "(2006) Foo", "[2006] Foo", "2006 Foo", "2006 - Foo".
@@ -584,10 +601,13 @@ fn strip_list_number_prefix(s: &str) -> Option<&str> {
         return None;
     }
     let rest = &t[digit_len..];
-    let after = rest
-        .strip_prefix('.')
-        .or_else(|| rest.strip_prefix(')'))?
-        .trim_start();
+    let after_punct = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    // Require whitespace after `.` or `)` so dotted titles like "3.15.20"
+    // or "2.0" are never misread as list numbers.
+    if !after_punct.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = after_punct.trim_start();
     if after.is_empty() {
         return None;
     }

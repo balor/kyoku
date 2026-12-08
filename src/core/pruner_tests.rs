@@ -237,7 +237,8 @@ fn delete_album_preserves_tracks_that_belong_to_collections() {
     assert_eq!(plan.promote_paths, vec![(tid, copy.display().to_string())]);
     assert_eq!(plan.files_to_delete, vec![primary.clone()]);
 
-    let report = apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
+    let report =
+        apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
 
     assert_eq!(report.albums_deleted, 1);
     assert_eq!(report.tracks_deleted, 0);
@@ -283,7 +284,8 @@ fn delete_album_without_file_delete_does_not_promote_collection_copy() {
     let plan = plan_delete_albums(&conn, &music, &[aid], std::slice::from_ref(&music)).unwrap();
     assert_eq!(plan.promote_paths, vec![(tid, copy.display().to_string())]);
 
-    let report = apply_delete_plan(&conn, &music, &plan, false, std::slice::from_ref(&music)).unwrap();
+    let report =
+        apply_delete_plan(&conn, &music, &plan, false, std::slice::from_ref(&music)).unwrap();
 
     assert_eq!(report.files_deleted, 0);
     let row = queries::get_track(&conn, &music, tid).unwrap().unwrap();
@@ -361,7 +363,8 @@ fn apply_delete_plan_keeps_files_when_flag_false() {
     let tid = add_album_track(&conn, p.clone(), "Artist", "Album", 1, "Song", None);
     let plan = plan_delete_tracks(&conn, &music, &[tid], std::slice::from_ref(&music)).unwrap();
 
-    let report = apply_delete_plan(&conn, &music, &plan, false, std::slice::from_ref(&music)).unwrap();
+    let report =
+        apply_delete_plan(&conn, &music, &plan, false, std::slice::from_ref(&music)).unwrap();
 
     assert_eq!(report.tracks_deleted, 1);
     assert_eq!(
@@ -384,7 +387,8 @@ fn apply_delete_plan_removes_files_and_empty_parents() {
     let tid = add_album_track(&conn, p.clone(), "Artist", "Album", 1, "Song", None);
     let plan = plan_delete_tracks(&conn, &music, &[tid], std::slice::from_ref(&music)).unwrap();
 
-    let report = apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
+    let report =
+        apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
 
     assert_eq!(report.files_deleted, 1);
     assert_eq!(report.tracks_deleted, 1);
@@ -411,7 +415,8 @@ fn apply_delete_plan_rejects_path_outside_managed_roots() {
     let plan = plan_delete_tracks(&conn, &music, &[tid], &[tmp.path().to_path_buf()]).unwrap();
     assert_eq!(plan.files_to_delete, vec![outside.clone()]);
 
-    let report = apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
+    let report =
+        apply_delete_plan(&conn, &music, &plan, true, std::slice::from_ref(&music)).unwrap();
 
     assert_eq!(report.files_deleted, 0, "apply must refuse unmanaged paths");
     assert!(outside.exists(), "file outside cleanup_roots is untouched");
