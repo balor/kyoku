@@ -16,7 +16,8 @@ use crate::db::queries;
 
 use super::keybindings as keys;
 use super::mouse::MouseAreas;
-use super::themes::Theme;
+use super::themes::omarchy::ThemeFingerprint;
+use super::themes::{self, Theme};
 use super::views::collections::{CollectionDetailView, CollectionsView};
 use super::views::detail::AlbumDetailView;
 use super::views::edit::EditorView;
@@ -26,6 +27,8 @@ use super::views::import::ImportView;
 use super::views::library::LibraryView;
 use super::widgets::cover_preview::CoverRegistry;
 use super::widgets::input::TextInput;
+
+const OMARCHY_THEME_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppView {
@@ -45,7 +48,7 @@ pub enum AppAction {
 
 pub struct App {
     pub view: AppView,
-    pub theme: &'static Theme,
+    pub theme: Theme,
     pub conn: Connection,
     pub settings: Settings,
     pub inbox_count: usize,
@@ -78,27 +81,37 @@ pub struct App {
     pub mouse_areas: MouseAreas,
     /// Last left-click `(time, column, row)` for double-click detection.
     last_click: Option<(Instant, u16, u16)>,
+
+    /// Last observed Omarchy theme file fingerprint for live theme switching.
+    omarchy_theme_fingerprint: Option<ThemeFingerprint>,
+    /// Last time we checked Omarchy's active theme file on disk.
+    last_theme_check: Option<Instant>,
 }
 
 impl App {
-    pub fn new(conn: Connection, settings: Settings, theme: &'static Theme) -> Self {
+    pub fn new(conn: Connection, settings: Settings, theme: Theme) -> Self {
         Self::new_with_covers(conn, settings, theme, CoverRegistry::new())
     }
 
     /// Construct an `App` with cover previews disabled (no stdio terminal probe),
     /// suitable for deterministic headless TUI integration tests.
     #[allow(dead_code)]
-    pub fn new_headless(conn: Connection, settings: Settings, theme: &'static Theme) -> Self {
+    pub fn new_headless(conn: Connection, settings: Settings, theme: Theme) -> Self {
         Self::new_with_covers(conn, settings, theme, CoverRegistry::headless())
     }
 
     fn new_with_covers(
         conn: Connection,
         settings: Settings,
-        theme: &'static Theme,
+        theme: Theme,
         covers: CoverRegistry,
     ) -> Self {
         let track_count = queries::count_tracks(&conn).unwrap_or(0);
+        let omarchy_theme_fingerprint = if themes::uses_omarchy_theme(&settings.ui) {
+            themes::omarchy::theme_fingerprint()
+        } else {
+            None
+        };
 
         let mut app = Self {
             view: AppView::Library,
@@ -128,6 +141,9 @@ impl App {
 
             mouse_areas: MouseAreas::default(),
             last_click: None,
+
+            omarchy_theme_fingerprint,
+            last_theme_check: Some(Instant::now()),
         };
 
         // Initial data load
@@ -260,6 +276,33 @@ impl App {
         )
     }
 
+    pub(super) fn reload_theme(&mut self) {
+        self.theme = themes::resolve_theme(&self.settings.ui);
+        if themes::uses_omarchy_theme(&self.settings.ui) {
+            self.omarchy_theme_fingerprint = themes::omarchy::theme_fingerprint();
+            self.last_theme_check = Some(Instant::now());
+        }
+    }
+
+    fn poll_omarchy_theme(&mut self) {
+        if !themes::uses_omarchy_theme(&self.settings.ui) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_theme_check
+            && now.duration_since(last) < OMARCHY_THEME_POLL_INTERVAL
+        {
+            return;
+        }
+        self.last_theme_check = Some(now);
+
+        let current_fp = themes::omarchy::theme_fingerprint();
+        if current_fp != self.omarchy_theme_fingerprint {
+            self.omarchy_theme_fingerprint = current_fp;
+            self.theme = themes::resolve_theme(&self.settings.ui);
+        }
+    }
+
     pub fn tick(&mut self) {
         // Check debounced search
         if let Some(deadline) = self.search_debounce
@@ -268,6 +311,9 @@ impl App {
             self.on_search_changed();
             self.search_debounce = None;
         }
+
+        // Follow live Omarchy Linux theme switches (`Super+Ctrl+T`)
+        self.poll_omarchy_theme();
 
         // Tick import view for background operations
         if self.view == AppView::Import {

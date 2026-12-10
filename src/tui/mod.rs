@@ -24,10 +24,10 @@ use crate::core::importer;
 use crate::db::queries;
 
 use self::app::{App, AppAction};
-use self::themes::theme_by_name;
+use self::themes::resolve_theme;
 
 pub fn run(conn: Connection, settings: Settings) -> anyhow::Result<()> {
-    let theme = theme_by_name(&settings.ui.theme);
+    let theme = resolve_theme(&settings.ui);
 
     // Calculate inbox count
     let inbox_count = importer::scan_inbox(

@@ -127,6 +127,8 @@ The TUI is keyboard-first but mouse-aware: scroll wheels move the cursor, clicks
 
 Config lives at `$XDG_CONFIG_HOME/kyoku/config.toml`, or `~/.config/kyoku/config.toml` if that variable isn't set. The global `--config <path>` flag reads (or, for `kyoku setup`, writes) a different config file for one invocation — handy for keeping multiple libraries separate or testing config changes: `kyoku --config ~/alt/config.toml`. The database location is configurable during setup. Run `kyoku paths` to see the exact locations on your machine.
 
+Built-in themes (`[ui] theme`) are `tokyo-night`, `tokyo-night-light`, `kanagawa`, and `kanagawa-lotus`. On **Omarchy Linux**, set `theme = "omarchy"` (or set `omarchy_theme = true` alongside any built-in `theme` as a fallback for non-Omarchy machines) to load the active system palette from Omarchy's `colors.toml` (supports both Omarchy 4 and Omarchy 3) and follow live theme switches.
+
 To pin a specific music player for `p`/`kyoku play` (otherwise auto-detected), set `[player] command` or, on macOS only, `[player] app` — see [External player hand-off](#external-player-hand-off) for the full auto-detect tables per platform.
 
 ---

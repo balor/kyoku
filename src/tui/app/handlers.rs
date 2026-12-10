@@ -610,9 +610,12 @@ impl App {
         }
     }
 
-    /// Full refresh: reloads counts and the current view's data from disk/DB.
-    /// Useful when files are added to the inbox while the TUI is running.
+    /// Full refresh: reloads counts, active system theme (if enabled), and
+    /// the current view's data from disk/DB.
+    /// Useful when files are added to the inbox or the Omarchy theme changes
+    /// while the TUI is running.
     pub(super) fn refresh(&mut self) {
+        self.reload_theme();
         self.refresh_counts();
         let view = self.view.clone();
         self.reload_view_preserving_cursor(&view);

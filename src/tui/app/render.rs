@@ -48,7 +48,7 @@ impl App {
         let y = (area.height - height) / 2;
         let rect = Rect::new(area.x + x, area.y + y, width, height);
         frame.render_widget(ratatui::widgets::Clear, rect);
-        self.global_search.render(frame, rect, self.theme);
+        self.global_search.render(frame, rect, &self.theme);
         self.mouse_areas.global_search = rect;
         // [x] on the top-right border — clicks route to Esc, which closes.
         if rect.width >= 8 {
@@ -114,7 +114,7 @@ impl App {
             .constraints([Constraint::Length(search_width), Constraint::Min(0)])
             .split(area);
 
-        self.search.render(frame, chunks[0], self.theme);
+        self.search.render(frame, chunks[0], &self.theme);
 
         let tab = Paragraph::new(Span::styled(
             tab_indicator,
@@ -147,13 +147,14 @@ impl App {
 
         self.render_header(frame, chunks[0]);
         self.render_search_bar(frame, chunks[1]);
-        self.library.render(frame, chunks[2], self.theme);
+        self.library.render(frame, chunks[2], &self.theme);
         self.mouse_areas.modal_close = self.library.modal_close;
-        self.library.render_detail_bar(frame, chunks[3], self.theme);
+        self.library
+            .render_detail_bar(frame, chunks[3], &self.theme);
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[4],
-            self.theme,
+            &self.theme,
             &[
                 ("i", "import"),
                 ("O", "organize"),
@@ -182,14 +183,14 @@ impl App {
 
         self.render_header(frame, chunks[0]);
         self.render_search_bar(frame, chunks[1]);
-        self.collections.render(frame, chunks[2], self.theme);
+        self.collections.render(frame, chunks[2], &self.theme);
         self.mouse_areas.modal_close = self.collections.modal_close;
         self.collections
-            .render_detail_bar(frame, chunks[3], self.theme);
+            .render_detail_bar(frame, chunks[3], &self.theme);
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[4],
-            self.theme,
+            &self.theme,
             &[
                 ("n", "new"),
                 ("R", "rename"),
@@ -214,12 +215,12 @@ impl App {
             ])
             .split(area);
 
-        self.search.render(frame, chunks[0], self.theme);
+        self.search.render(frame, chunks[0], &self.theme);
         self.mouse_areas.search_bar = chunks[0];
         self.album_detail.render(
             frame,
             chunks[1],
-            self.theme,
+            &self.theme,
             &mut self.covers,
             self.settings.ui.show_cover_preview,
         );
@@ -227,7 +228,7 @@ impl App {
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[2],
-            self.theme,
+            &self.theme,
             &[
                 ("e", "edit"),
                 ("R", "rename"),
@@ -253,14 +254,14 @@ impl App {
             ])
             .split(area);
 
-        self.search.render(frame, chunks[0], self.theme);
+        self.search.render(frame, chunks[0], &self.theme);
         self.mouse_areas.search_bar = chunks[0];
-        self.collection_detail.render(frame, chunks[1], self.theme);
+        self.collection_detail.render(frame, chunks[1], &self.theme);
         self.mouse_areas.modal_close = self.collection_detail.modal_close;
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[2],
-            self.theme,
+            &self.theme,
             &[
                 ("e", "edit"),
                 ("R", "rename"),
@@ -284,16 +285,16 @@ impl App {
             ])
             .split(area);
 
-        self.import.render(frame, chunks[0], self.theme);
+        self.import.render(frame, chunks[0], &self.theme);
 
         // Cancel-confirmation popup overlays the import view.
         if let Some(state) = &self.import.confirm_cancel {
-            self.mouse_areas.modal_close = state.popup.render(frame, chunks[0], self.theme);
+            self.mouse_areas.modal_close = state.popup.render(frame, chunks[0], &self.theme);
         }
 
         let hints = self.import.status_hints();
         self.mouse_areas.status_hints =
-            crate::tui::widgets::status_bar::render(frame, chunks[1], self.theme, &hints);
+            crate::tui::widgets::status_bar::render(frame, chunks[1], &self.theme, &hints);
     }
 
     fn render_editor(&mut self, frame: &mut Frame, area: Rect) {
@@ -305,19 +306,19 @@ impl App {
             ])
             .split(area);
 
-        self.editor.render(frame, chunks[0], self.theme);
+        self.editor.render(frame, chunks[0], &self.theme);
         if let Some(popup) = &self.editor.pending_discard {
-            self.mouse_areas.modal_close = popup.render(frame, chunks[0], self.theme);
+            self.mouse_areas.modal_close = popup.render(frame, chunks[0], &self.theme);
         }
         self.mouse_areas.status_hints = crate::tui::widgets::status_bar::render(
             frame,
             chunks[1],
-            self.theme,
+            &self.theme,
             &[("Enter", "edit field"), ("Tab", "next"), ("Ctrl+S", "save")],
         );
     }
 
     fn render_help_overlay(&mut self, frame: &mut Frame, area: Rect) {
-        self.mouse_areas.modal_close = self.help.render(frame, area, self.theme);
+        self.mouse_areas.modal_close = self.help.render(frame, area, &self.theme);
     }
 }

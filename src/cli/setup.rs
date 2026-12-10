@@ -23,7 +23,8 @@ pub fn run(current: Settings, config_path: &std::path::Path) -> anyhow::Result<(
     );
     println!();
 
-    if config_path.exists() {
+    let is_first_run = !config_path.exists();
+    if !is_first_run {
         let overwrite = Confirm::new("Config file already exists. Overwrite?")
             .with_default(false)
             .prompt()?;
@@ -255,15 +256,27 @@ pub fn run(current: Settings, config_path: &std::path::Path) -> anyhow::Result<(
 
     // Theme
     println!();
+    let omarchy_detected = crate::tui::themes::omarchy::is_available();
+    let omarchy_label = if omarchy_detected {
+        "omarchy (Omarchy Linux system theme — detected)"
+    } else {
+        "omarchy (Omarchy Linux system theme; falls back to tokyo-night)"
+    };
     let themes = vec![
         "tokyo-night (dark)",
         "tokyo-night-light (light)",
         "kanagawa (dark)",
         "kanagawa-lotus (light)",
+        omarchy_label,
     ];
+    let current_theme = if current.ui.omarchy_theme || (is_first_run && omarchy_detected) {
+        "omarchy"
+    } else {
+        current.ui.theme.as_str()
+    };
     let default_idx = themes
         .iter()
-        .position(|t| t.starts_with(&current.ui.theme))
+        .position(|t| t.split_whitespace().next() == Some(current_theme))
         .unwrap_or(0);
     let selected = Select::new("Theme:", themes)
         .with_starting_cursor(default_idx)
@@ -283,7 +296,15 @@ pub fn run(current: Settings, config_path: &std::path::Path) -> anyhow::Result<(
     next.library.inbox_dirs = inbox_dirs;
     next.musicbrainz.name_script = name_script;
     next.musicbrainz.cover_art_size = cover_art_size;
-    next.ui.theme = theme;
+    if theme == "omarchy" {
+        next.ui.omarchy_theme = true;
+        if !current.ui.omarchy_theme {
+            next.ui.theme = theme;
+        }
+    } else {
+        next.ui.theme = theme;
+        next.ui.omarchy_theme = false;
+    }
 
     let config_content = render_config(&next)?;
 

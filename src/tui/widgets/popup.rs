@@ -111,7 +111,7 @@ mod tests {
                 let layout = render_popup(
                     frame,
                     frame.area(),
-                    theme,
+                    &theme,
                     &[],
                     PopupSpec {
                         title: "T",
@@ -138,7 +138,7 @@ mod tests {
                 let layout = render_popup(
                     frame,
                     frame.area(),
-                    theme,
+                    &theme,
                     &[],
                     PopupSpec {
                         title: "T",

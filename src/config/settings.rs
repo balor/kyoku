@@ -187,6 +187,15 @@ pub struct UiSettings {
     /// rather keep plain selection.
     #[serde(default = "default_true")]
     pub mouse: bool,
+
+    /// Follow the active Omarchy Linux system theme when running on Omarchy
+    /// (`$XDG_STATE_HOME/omarchy/current/theme/colors.toml` on Omarchy 4 or
+    /// `$XDG_CONFIG_HOME/omarchy/current/theme/colors.toml` on Omarchy 3).
+    /// Falls back to `theme` on other systems or if no Omarchy theme is found.
+    /// Setting `theme = "omarchy"` enables the same behavior using
+    /// `tokyo-night` as the fallback.
+    #[serde(default)]
+    pub omarchy_theme: bool,
 }
 
 // Default value functions
@@ -360,6 +369,7 @@ impl Default for UiSettings {
             theme: default_theme(),
             show_cover_preview: true,
             mouse: true,
+            omarchy_theme: false,
         }
     }
 }
@@ -373,6 +383,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.ui.theme, "tokyo-night");
         assert!(settings.ui.mouse);
+        assert!(!settings.ui.omarchy_theme);
         assert_eq!(settings.import.auto_match_threshold, 0.85);
         assert_eq!(settings.import.match_candidates, 5);
     }
@@ -389,6 +400,7 @@ music_dir = "/home/user/Music"
             PathBuf::from("/home/user/Music")
         );
         assert_eq!(settings.ui.theme, "tokyo-night");
+        assert!(!settings.ui.omarchy_theme);
     }
 
     #[test]
@@ -411,6 +423,7 @@ write_tags = false
 [ui]
 theme = "kanagawa"
 mouse = false
+omarchy_theme = true
 "#;
         let settings: Settings = toml::from_str(toml).unwrap();
         assert_eq!(settings.library.music_dir, PathBuf::from("/data/music"));
@@ -420,6 +433,7 @@ mouse = false
         assert!(!settings.tagging.write_tags);
         assert_eq!(settings.ui.theme, "kanagawa");
         assert!(!settings.ui.mouse);
+        assert!(settings.ui.omarchy_theme);
     }
 
     #[test]

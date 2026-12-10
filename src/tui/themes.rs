@@ -1,5 +1,10 @@
+pub mod omarchy;
+
 use ratatui::style::Color;
 
+use crate::config::settings::UiSettings;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     // Backgrounds
     pub bg: Color,
@@ -102,11 +107,100 @@ pub const KANAGAWA_LOTUS: Theme = Theme {
     orange: Color::Rgb(0xcc, 0x69, 0x0e),
 };
 
-pub fn theme_by_name(name: &str) -> &'static Theme {
-    match name {
-        "tokyo-night-light" => &TOKYO_NIGHT_LIGHT,
-        "kanagawa" => &KANAGAWA,
-        "kanagawa-lotus" => &KANAGAWA_LOTUS,
-        _ => &TOKYO_NIGHT,
+/// Resolve a built-in theme name without probing the system environment.
+pub fn builtin_theme_by_name(name: &str) -> Theme {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "tokyo-night-light" => TOKYO_NIGHT_LIGHT,
+        "kanagawa" => KANAGAWA,
+        "kanagawa-lotus" => KANAGAWA_LOTUS,
+        _ => TOKYO_NIGHT,
+    }
+}
+
+/// Returns `true` when the user configured kyoku to follow the Omarchy Linux
+/// system theme (either via `ui.omarchy_theme = true` or `ui.theme = "omarchy"`).
+pub fn uses_omarchy_theme(ui: &UiSettings) -> bool {
+    ui.omarchy_theme
+        || ui.theme.eq_ignore_ascii_case("omarchy")
+        || ui.theme.eq_ignore_ascii_case("auto")
+}
+
+/// Resolve the active theme from a theme name alone. `"omarchy"` and `"auto"`
+/// read the Omarchy system theme when available and fall back to Tokyo Night.
+pub fn theme_by_name(name: &str) -> Theme {
+    if name.eq_ignore_ascii_case("omarchy") || name.eq_ignore_ascii_case("auto") {
+        omarchy::load_system_theme().unwrap_or(TOKYO_NIGHT)
+    } else {
+        builtin_theme_by_name(name)
+    }
+}
+
+/// Resolve the active theme from `[ui]` settings. When `ui.omarchy_theme` is
+/// enabled (or `ui.theme` is `"omarchy"` / `"auto"`), loads the Omarchy Linux
+/// system theme if present and falls back to `ui.theme` (or Tokyo Night).
+pub fn resolve_theme(ui: &UiSettings) -> Theme {
+    resolve_theme_with_loader(ui, omarchy::load_system_theme)
+}
+
+fn resolve_theme_with_loader(
+    ui: &UiSettings,
+    load_omarchy: impl FnOnce() -> Option<Theme>,
+) -> Theme {
+    if uses_omarchy_theme(ui)
+        && let Some(system_theme) = load_omarchy()
+    {
+        return system_theme;
+    }
+    builtin_theme_by_name(&ui.theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_theme_uses_omarchy_when_flag_enabled_and_available() {
+        let ui = UiSettings {
+            theme: "kanagawa".to_string(),
+            omarchy_theme: true,
+            ..UiSettings::default()
+        };
+        let resolved = resolve_theme_with_loader(&ui, || Some(KANAGAWA_LOTUS));
+        assert_eq!(resolved, KANAGAWA_LOTUS);
+    }
+
+    #[test]
+    fn resolve_theme_falls_back_to_configured_theme_when_omarchy_absent() {
+        let ui = UiSettings {
+            theme: "kanagawa".to_string(),
+            omarchy_theme: true,
+            ..UiSettings::default()
+        };
+        let resolved = resolve_theme_with_loader(&ui, || None);
+        assert_eq!(resolved, KANAGAWA);
+    }
+
+    #[test]
+    fn resolve_theme_uses_omarchy_when_theme_name_is_omarchy() {
+        let ui = UiSettings {
+            theme: "omarchy".to_string(),
+            omarchy_theme: false,
+            ..UiSettings::default()
+        };
+        assert_eq!(resolve_theme_with_loader(&ui, || Some(KANAGAWA)), KANAGAWA);
+        assert_eq!(resolve_theme_with_loader(&ui, || None), TOKYO_NIGHT);
+    }
+
+    #[test]
+    fn resolve_theme_does_not_probe_omarchy_when_disabled() {
+        let ui = UiSettings {
+            theme: "tokyo-night-light".to_string(),
+            omarchy_theme: false,
+            ..UiSettings::default()
+        };
+        let resolved = resolve_theme_with_loader(&ui, || {
+            panic!("omarchy loader must not be called when disabled")
+        });
+        assert_eq!(resolved, TOKYO_NIGHT_LIGHT);
     }
 }
